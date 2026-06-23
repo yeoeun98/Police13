@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>designed_lane</name>
+  <version>0.0.1</version>
+  <description>Stage 1 bus/designated lane input and HD map visualizer.</description>
+
+  <maintainer email="user@example.com">Police13</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>morai_msgs</exec_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+</package>

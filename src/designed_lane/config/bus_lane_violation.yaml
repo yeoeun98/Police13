@@ -1,0 +1,90 @@
+topics:
+  lidar: /lidar3D
+  image: /image_jpeg/compressed
+  object: /Object_topic
+  tf: /tf
+
+debug_topics:
+  lidar: /debug/bus_lane/input_lidar
+  image_compressed: /debug/bus_lane/input_image/compressed
+  image_lane_projection_compressed: /debug/bus_lane/image_lane_projection/compressed
+  object_marker: /debug/bus_lane/input_objects_marker
+  hdmap_bus_lane_marker: /debug/bus_lane/hdmap_bus_lane_marker
+
+frames:
+  map: map
+  base: base_link
+  camera: Camera-4
+
+hd_map:
+  path: /home/yeoh/Police13/HD-Map/K-city-20260512T090209Z-3-001/K-city
+  link_file: A2_LINK.shp
+  surface_line_file: B2_SURFACELINEMARK.shp
+  convert_utm_to_local: true
+  local_origin_in_global: [302459.942, 4122635.537, 28.991]
+  bus_lane_type_names: ["bus", "bus_lane", "BUS", "Bus", "designated_lane"]
+  # K-city A2_LINK.dbf 기준 현재 후보 필드. 실제 지정차로 정의가 확인되면 조정한다.
+  bus_lane_link_types: ["4"]
+  bus_lane_link_ids: []
+  lane_width_m: 3.5
+  html_context_margin_m: 150.0
+  debug_plot_path: /home/yeoh/Police13/bus_lane_hdmap_debug.png
+  debug_html_path: /home/yeoh/Police13/bus_lane_hdmap_debug.html
+
+object:
+  message_type: morai_msgs/ObjectStatusList
+  position_frame: global
+  bus_class_names: ["bus", "BUS", "Bus"]
+  use_bbox_center: true
+
+violation:
+  confirm_count: 3
+  cooldown_time: 3.0
+  target_object_names: ["2015_Kia_K5"]
+
+debug:
+  enable_republish: true
+  enable_object_marker: true
+  enable_hdmap_marker: true
+  enable_hdmap_plot: true
+  enable_hdmap_html: true
+  enable_image_lane_projection: true
+  print_loaded_bus_lane_count: true
+  status_print_hz: 1.0
+
+projection:
+  camera_frame: Camera-4
+  use_tf_camera_translation: true
+  use_tf_camera_rotation_correction: true
+  projection_mode: bbox
+  draw_centerline: false
+  camera_position_xyz: [1.5, 0.3, 9.4]
+  # TF base_link -> Camera-4 회전으로 vehicle->camera_mount를 만든 뒤,
+  # mount 좌표를 optical 좌표(x-right, y-down, z-forward)로 한 번만 변환한다.
+  camera_rotation_zyx_deg: [0.0, 0.0, 0.0]
+  fx: 0.0
+  fy: 0.0
+  cx: -1.0
+  cy: -1.0
+  hfov_deg: 90.0
+  vfov_deg: 0.0
+  lane_z_m: 0.0
+  max_lanes: 80
+  max_projection_distance_m: 120.0
+  bbox_thickness: 12
+  lane_fill_alpha: 0.22
+  lane_outline_thickness: 4
+  draw_projection_labels: true
+  projection_label_lanes: 5
+  draw_object_2d_bbox: true
+  object_default_size_xyz: [4.5, 2.0, 1.7]
+  enable_object_occlusion_filter: true
+  occlusion_overlap_threshold: 0.25
+  min_visible_bbox_area_px: 80
+  polygon_thickness: 8
+  centerline_thickness: 12
+  debug_text_path: /home/yeoh/Police13/bus_lane_projection_debug.txt
+  debug_text_save_count: 5
+  debug_text_frame_stride: 30
+  debug_sample_lanes: 5
+  debug_sample_points_per_lane: 6

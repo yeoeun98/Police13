@@ -1,0 +1,9 @@
+<launch>
+  <arg name="config" default="$(find designed_lane)/config/bus_lane_violation.yaml"/>
+  <rosparam command="load" file="$(arg config)"/>
+
+  <node pkg="designed_lane"
+        type="bus_lane_violation_node.py"
+        name="bus_lane_violation_node"
+        output="screen"/>
+</launch>
