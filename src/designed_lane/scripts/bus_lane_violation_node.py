@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import math
 import os
+import random
 import struct
 import traceback
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 import rospy
+import sensor_msgs.point_cloud2 as pc2
+import message_filters
 from geometry_msgs.msg import Point
 from sensor_msgs.msg import CompressedImage, PointCloud2
 from std_msgs.msg import ColorRGBA
@@ -19,6 +22,11 @@ try:
     from morai_msgs.msg import ObjectStatusList
 except ImportError:
     ObjectStatusList = None
+
+try:
+    from custom_msgs.msg import BoundingBoxArray
+except ImportError:
+    BoundingBoxArray = None
 
 try:
     from shapely.geometry import LineString
@@ -393,13 +401,27 @@ class BusLaneViolationNode:
         rospy.init_node("bus_lane_violation_node")
         self.load_params()
 
+        self.latest_raw_lidar_msg = None
         self.latest_lidar_msg = None
         self.latest_image_msg = None
         self.latest_object_msg = None
+        self.latest_bbox_msg = None
         self.latest_tf_msg = None
         self.object_count = 0
+        self.bbox_count = 0
+        self.lidar_bbox_object_count = 0
         self.projection_frame_count = 0
         self.projection_debug_write_count = 0
+        self.lidar_input_count = 0
+        self.lidar_output_count = 0
+        self.lidar_error_count = 0
+        self.lidar_first_cloud_logged = False
+        self.lidar_last_input_points = 0
+        self.lidar_last_output_points = 0
+        self.lidar_last_ground_removed = 0
+        self.lidar_last_ground_method = "disabled"
+        self.lidar_last_z_stats = "n/a"
+        self.lidar_projection_calib_logged = False
 
         self.hdmap_loader = HDMapBusLaneLoader(self.hd_map_path, self.hd_map_config)
         self.hdmap_loader.load()
@@ -424,18 +446,65 @@ class BusLaneViolationNode:
         self.frames = rospy.get_param("~frames", rospy.get_param("/frames", {}))
         self.hd_map_config = rospy.get_param("~hd_map", rospy.get_param("/hd_map", {}))
         self.object_config = rospy.get_param("~object", rospy.get_param("/object", {}))
+        self.bbox_object_config = rospy.get_param("~bbox_object", rospy.get_param("/bbox_object", {}))
         self.violation_config = rospy.get_param("~violation", rospy.get_param("/violation", {}))
         self.debug = rospy.get_param("~debug", rospy.get_param("/debug", {}))
         self.projection_config = rospy.get_param("~projection", rospy.get_param("/projection", {}))
+        self.lidar_extrinsic_config = rospy.get_param("~lidar_extrinsic", rospy.get_param("/lidar_extrinsic", {}))
+        self.lidar_projection_config = rospy.get_param("~lidar_projection", rospy.get_param("/lidar_projection", {}))
+        self.lidar_preprocess_config = rospy.get_param("~lidar_preprocess", rospy.get_param("/lidar_preprocess", {}))
+        self.sync_config = rospy.get_param("~sync", rospy.get_param("/sync", {}))
         self.hd_map_path = self.hd_map_config.get("path", "/home/yeoh/Police13/HD-Map/K-city-20260512T090209Z-3-001/K-city")
         self.map_frame = self.frames.get("map", "map")
         self.camera_frame = self.projection_config.get("camera_frame", self.frames.get("camera", "Camera-4"))
+        self.sync_enabled = bool(self.sync_config.get("enabled", True))
+        self.sync_slop_sec = float(self.sync_config.get("slop_sec", 0.10))
+        self.sync_queue_size = int(self.sync_config.get("queue_size", 20))
+        self.load_lidar_preprocess_params()
+
+    def load_lidar_preprocess_params(self):
+        cfg = self.lidar_preprocess_config
+        self.lidar_preprocess_enabled = bool(cfg.get("enabled", True))
+        self.lidar_forward_axis = str(cfg.get("forward_axis", "x")).lower()
+        self.lidar_min_forward_m = float(cfg.get("min_forward_m", 0.0))
+        self.lidar_skip_nans = bool(cfg.get("skip_nans", True))
+
+        ground_cfg = cfg.get("ground_filter", {})
+        self.lidar_ground_enabled = bool(ground_cfg.get("enabled", True))
+        self.lidar_ground_method = str(ground_cfg.get("method", "height")).lower()
+        self.lidar_height_min_z_m = float(ground_cfg.get("height_min_z_m", 0.35))
+        self.lidar_use_mount_correction = bool(ground_cfg.get("use_mount_correction", True))
+        self.lidar_mount_roll_rad = math.radians(float(ground_cfg.get("mount_roll_deg", 0.0)))
+        self.lidar_mount_pitch_rad = math.radians(float(ground_cfg.get("mount_pitch_deg", 0.0)))
+        self.lidar_mount_yaw_rad = math.radians(float(ground_cfg.get("mount_yaw_deg", 0.0)))
+        self.lidar_ground_distance_m = float(ground_cfg.get("plane_distance_m", 0.18))
+        self.lidar_ground_ransac_iterations = int(ground_cfg.get("ransac_iterations", 80))
+        self.lidar_ground_min_inliers = int(ground_cfg.get("min_inliers", 120))
+        self.lidar_ground_max_plane_tilt_deg = float(ground_cfg.get("max_plane_tilt_deg", 12.0))
+        self.lidar_ground_candidate_min_z = float(ground_cfg.get("candidate_min_z_m", -3.0))
+        self.lidar_ground_candidate_max_z = float(ground_cfg.get("candidate_max_z_m", 0.6))
+        self.lidar_ground_fallback_max_z = float(ground_cfg.get("fallback_max_z_m", -1.25))
 
     def setup_publishers(self):
         self.debug_lidar_pub = rospy.Publisher(self.debug_topics.get("lidar", "/debug/bus_lane/input_lidar"), PointCloud2, queue_size=1)
         self.debug_image_pub = rospy.Publisher(self.debug_topics.get("image_compressed", "/debug/bus_lane/input_image/compressed"), CompressedImage, queue_size=1)
+        self.image_object_bboxes_pub = rospy.Publisher(
+            self.debug_topics.get("image_object_bboxes_compressed", "/debug/bus_lane/image_object_bboxes/compressed"),
+            CompressedImage,
+            queue_size=1,
+        )
+        self.image_bbox_lidar_points_pub = rospy.Publisher(
+            self.debug_topics.get("image_bbox_lidar_points_compressed", "/debug/bus_lane/image_bbox_lidar_points/compressed"),
+            CompressedImage,
+            queue_size=1,
+        )
         self.image_lane_projection_pub = rospy.Publisher(
             self.debug_topics.get("image_lane_projection_compressed", "/debug/bus_lane/image_lane_projection/compressed"),
+            CompressedImage,
+            queue_size=1,
+        )
+        self.image_lidar_projection_pub = rospy.Publisher(
+            self.debug_topics.get("image_lidar_projection_compressed", "/debug/bus_lane/image_lidar_projection/compressed"),
             CompressedImage,
             queue_size=1,
         )
@@ -446,11 +515,55 @@ class BusLaneViolationNode:
         object_msg_type = self.object_config.get("message_type", "morai_msgs/ObjectStatusList")
         object_cls = self._resolve_object_message_type(object_msg_type)
         rospy.loginfo("Stage 1 object topic type: %s", getattr(object_cls, "_type", object_cls.__name__))
+        rospy.loginfo(
+            "Bus lane lidar preprocess: input=%s enabled=%s forward_rule=%s>=%.2fm ground_enabled=%s ground_method=%s",
+            self.topics.get("lidar", "/velodyne_points"),
+            self.lidar_preprocess_enabled,
+            self.lidar_forward_axis,
+            self.lidar_min_forward_m,
+            self.lidar_ground_enabled,
+            self.lidar_ground_method,
+        )
 
-        rospy.Subscriber(self.topics.get("lidar", "/lidar3D"), PointCloud2, self.lidar_callback, queue_size=1)
-        rospy.Subscriber(self.topics.get("image", "/image_jpeg/compressed"), CompressedImage, self.image_callback, queue_size=1)
         rospy.Subscriber(self.topics.get("object", "/Object_topic"), object_cls, self.object_callback, queue_size=1)
+        if self.sync_enabled and bool(self.bbox_object_config.get("enabled", True)) and BoundingBoxArray is not None:
+            self.setup_synchronized_subscribers()
+        else:
+            rospy.Subscriber(self.topics.get("lidar", "/velodyne_points"), PointCloud2, self.lidar_callback, queue_size=1)
+            rospy.Subscriber(self.topics.get("image", "/image_jpeg/compressed"), CompressedImage, self.image_callback, queue_size=1)
+            if BoundingBoxArray is None:
+                rospy.logwarn("custom_msgs/BoundingBoxArray is unavailable; bbox+lidar object mode disabled")
+            else:
+                rospy.Subscriber(
+                    self.topics.get("bbox", "/perception/object_bboxes"),
+                    BoundingBoxArray,
+                    self.bbox_callback,
+                    queue_size=1,
+                )
         rospy.Subscriber(self.topics.get("tf", "/tf"), TFMessage, self.tf_callback, queue_size=10)
+
+    def setup_synchronized_subscribers(self):
+        image_topic = self.topics.get("image", "/image_jpeg/compressed")
+        lidar_topic = self.topics.get("lidar", "/velodyne_points")
+        bbox_topic = self.topics.get("bbox", "/perception/object_bboxes")
+        self.sync_image_sub = message_filters.Subscriber(image_topic, CompressedImage)
+        self.sync_lidar_sub = message_filters.Subscriber(lidar_topic, PointCloud2)
+        self.sync_bbox_sub = message_filters.Subscriber(bbox_topic, BoundingBoxArray)
+        self.sync = message_filters.ApproximateTimeSynchronizer(
+            [self.sync_image_sub, self.sync_lidar_sub, self.sync_bbox_sub],
+            queue_size=self.sync_queue_size,
+            slop=self.sync_slop_sec,
+            allow_headerless=False,
+        )
+        self.sync.registerCallback(self.synced_sensor_callback)
+        rospy.loginfo(
+            "Bus lane synchronized input enabled: image=%s lidar=%s bbox=%s slop=%.3fs queue=%d",
+            image_topic,
+            lidar_topic,
+            bbox_topic,
+            self.sync_slop_sec,
+            self.sync_queue_size,
+        )
 
     def setup_timers(self):
         status_hz = float(self.debug.get("status_print_hz", 1.0))
@@ -460,14 +573,63 @@ class BusLaneViolationNode:
             rospy.Timer(rospy.Duration(1.0), self.publish_hdmap_marker_timer)
 
     def lidar_callback(self, msg):
-        self.latest_lidar_msg = msg
+        self.latest_raw_lidar_msg = msg
+        try:
+            self.latest_lidar_msg = self.preprocess_lidar_msg(msg) if self.lidar_preprocess_enabled else msg
+        except Exception as exc:
+            self.lidar_error_count += 1
+            self.latest_lidar_msg = msg
+            rospy.logerr_throttle(1.0, "Bus lane lidar preprocess failed; using raw cloud: %s\n%s", exc, traceback.format_exc())
         if self.debug.get("enable_republish", True):
-            self.debug_lidar_pub.publish(msg)
+            self.debug_lidar_pub.publish(self.latest_lidar_msg)
+
+    def synced_sensor_callback(self, image_msg, lidar_msg, bbox_msg):
+        self.latest_raw_lidar_msg = lidar_msg
+        self.latest_bbox_msg = bbox_msg
+        self.bbox_count = len(read_bbox_objects(bbox_msg))
+        try:
+            self.latest_lidar_msg = self.preprocess_lidar_msg(lidar_msg) if self.lidar_preprocess_enabled else lidar_msg
+        except Exception as exc:
+            self.lidar_error_count += 1
+            self.latest_lidar_msg = lidar_msg
+            rospy.logerr_throttle(1.0, "Bus lane synced lidar preprocess failed; using raw cloud: %s\n%s", exc, traceback.format_exc())
+        if self.debug.get("enable_republish", True):
+            self.debug_lidar_pub.publish(self.latest_lidar_msg)
+
+        dt_lidar = abs((image_msg.header.stamp - lidar_msg.header.stamp).to_sec())
+        dt_bbox = abs((image_msg.header.stamp - bbox_msg.header.stamp).to_sec())
+        rospy.loginfo_throttle(
+            2.0,
+            "synced_sensor_set: dt_image_lidar=%.3fs dt_image_bbox=%.3fs slop=%.3fs bbox_count=%d",
+            dt_lidar,
+            dt_bbox,
+            self.sync_slop_sec,
+            self.bbox_count,
+        )
+        self.image_callback(image_msg)
 
     def image_callback(self, msg):
         self.latest_image_msg = msg
         if self.debug.get("enable_republish", True):
             self.debug_image_pub.publish(msg)
+        if self.debug.get("enable_image_object_bboxes", True):
+            try:
+                bbox_image = self.make_object_bbox_debug_image(msg)
+            except Exception as exc:
+                rospy.logerr_throttle(1.0, "Object bbox image callback failed: %s\n%s", exc, traceback.format_exc())
+                bbox_image = self.make_projection_error_image(msg, "bbox image exception")
+            if bbox_image is not None:
+                self.image_object_bboxes_pub.publish(bbox_image)
+                rospy.loginfo_throttle(2.0, "Published object bbox image: %s", self.image_object_bboxes_pub.resolved_name)
+        if self.debug.get("enable_image_bbox_lidar_points", True):
+            try:
+                bbox_lidar_image = self.make_bbox_lidar_points_debug_image(msg)
+            except Exception as exc:
+                rospy.logerr_throttle(1.0, "BBox lidar points image callback failed: %s\n%s", exc, traceback.format_exc())
+                bbox_lidar_image = self.make_projection_error_image(msg, "bbox lidar points exception")
+            if bbox_lidar_image is not None:
+                self.image_bbox_lidar_points_pub.publish(bbox_lidar_image)
+                rospy.loginfo_throttle(2.0, "Published bbox lidar points image: %s", self.image_bbox_lidar_points_pub.resolved_name)
         if self.debug.get("enable_image_lane_projection", True):
             try:
                 projected = self.make_lane_projection_image(msg)
@@ -479,12 +641,25 @@ class BusLaneViolationNode:
                 rospy.loginfo_throttle(2.0, "Published lane projection image: %s", self.image_lane_projection_pub.resolved_name)
             else:
                 rospy.logwarn_throttle(1.0, "Lane projection returned None; no projected image published")
+        if self.debug.get("enable_image_lidar_projection", True):
+            try:
+                lidar_projected = self.make_lidar_projection_image(msg)
+            except Exception as exc:
+                rospy.logerr_throttle(1.0, "Lidar projection image callback failed: %s\n%s", exc, traceback.format_exc())
+                lidar_projected = self.make_projection_error_image(msg, "lidar projection exception")
+            if lidar_projected is not None:
+                self.image_lidar_projection_pub.publish(lidar_projected)
+                rospy.loginfo_throttle(2.0, "Published lidar projection image: %s", self.image_lidar_projection_pub.resolved_name)
 
     def object_callback(self, msg):
         self.latest_object_msg = msg
         self.object_count = len(self.read_morai_object_points(msg))
         if self.debug.get("enable_object_marker", True):
             self.object_marker_pub.publish(self.make_object_marker_array(msg))
+
+    def bbox_callback(self, msg):
+        self.latest_bbox_msg = msg
+        self.bbox_count = len(read_bbox_objects(msg))
 
     def tf_callback(self, msg):
         self.latest_tf_msg = msg
@@ -500,10 +675,20 @@ class BusLaneViolationNode:
 
     def publish_status_timer(self, _event):
         rospy.loginfo(
-            "Stage1 status | lidar received=%s image received=%s object received=%s tf received=%s object_count=%d loaded_bus_lane_count=%d",
+            "Stage1 status | lidar received=%s raw_lidar_msgs=%d lidar_points=%d->%d lidar_ground_removed=%d lidar_ground_method=%s lidar_z_stats=%s lidar_errors=%d image received=%s object received=%s bbox received=%s bbox_count=%d lidar_bbox_objects=%d tf received=%s object_count=%d loaded_bus_lane_count=%d",
             self.latest_lidar_msg is not None,
+            self.lidar_input_count,
+            self.lidar_last_input_points,
+            self.lidar_last_output_points,
+            self.lidar_last_ground_removed,
+            self.lidar_last_ground_method,
+            self.lidar_last_z_stats,
+            self.lidar_error_count,
             self.latest_image_msg is not None,
             self.latest_object_msg is not None,
+            self.latest_bbox_msg is not None,
+            self.bbox_count,
+            self.lidar_bbox_object_count,
             self.latest_tf_msg is not None,
             self.object_count,
             len(self.hdmap_loader.bus_lanes),
@@ -512,6 +697,157 @@ class BusLaneViolationNode:
     def publish_debug_inputs(self):
         # Stage 1 republish is performed directly in callbacks.
         pass
+
+    def preprocess_lidar_msg(self, msg: PointCloud2) -> PointCloud2:
+        self.lidar_input_count += 1
+        field_names = [field.name for field in msg.fields]
+        if not self.lidar_first_cloud_logged:
+            self.lidar_first_cloud_logged = True
+            rospy.loginfo(
+                "Bus lane first lidar cloud: frame_id=%s stamp=%.6f width=%d height=%d point_step=%d fields=%s",
+                msg.header.frame_id,
+                msg.header.stamp.to_sec(),
+                msg.width,
+                msg.height,
+                msg.point_step,
+                field_names,
+            )
+
+        if self.lidar_forward_axis not in field_names:
+            rospy.logwarn_throttle(
+                2.0,
+                "Bus lane lidar preprocess skipped: forward_axis=%s not found in fields=%s",
+                self.lidar_forward_axis,
+                field_names,
+            )
+            self.lidar_last_input_points = 0
+            self.lidar_last_output_points = 0
+            self.lidar_last_ground_removed = 0
+            self.lidar_last_ground_method = "missing_forward_axis"
+            return msg
+
+        axis_index = field_names.index(self.lidar_forward_axis)
+        points_out = []
+        input_points = 0
+        for point in pc2.read_points(msg, field_names=field_names, skip_nans=self.lidar_skip_nans):
+            input_points += 1
+            if float(point[axis_index]) >= self.lidar_min_forward_m:
+                points_out.append(point)
+
+        rear_filtered_count = len(points_out)
+        can_remove_ground = self.lidar_ground_enabled and all(name in field_names for name in ("x", "y", "z"))
+        if can_remove_ground:
+            if self.lidar_ground_method == "height":
+                points_out, method = self.remove_lidar_ground_by_height(points_out, field_names)
+            else:
+                points_out, method = self.remove_lidar_ground_by_ransac(points_out, field_names)
+            self.lidar_last_ground_method = method
+            self.lidar_last_ground_removed = rear_filtered_count - len(points_out)
+        else:
+            if self.lidar_ground_enabled:
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Bus lane lidar ground removal skipped: x/y/z fields are required, fields=%s",
+                    field_names,
+                )
+            self.lidar_last_ground_method = "disabled"
+            self.lidar_last_ground_removed = 0
+
+        out = pc2.create_cloud(msg.header, msg.fields, points_out)
+        out.is_dense = msg.is_dense and self.lidar_skip_nans
+        self.lidar_output_count += 1
+        self.lidar_last_input_points = input_points
+        self.lidar_last_output_points = len(points_out)
+        return out
+
+    def remove_lidar_ground_by_height(self, points, field_names):
+        if not points:
+            return points, "height_empty"
+        x_index = field_names.index("x")
+        y_index = field_names.index("y")
+        z_index = field_names.index("z")
+        filtered = []
+        leveled_z_values = []
+        for point in points:
+            _, _, leveled_z = self.rotate_lidar_to_level_frame(
+                float(point[x_index]),
+                float(point[y_index]),
+                float(point[z_index]),
+            )
+            leveled_z_values.append(leveled_z)
+            if leveled_z > self.lidar_height_min_z_m:
+                filtered.append(point)
+        method = "height_leveled(z>%.2f)" if self.lidar_use_mount_correction else "height_raw(z>%.2f)"
+        self.lidar_last_z_stats = summarize_values(leveled_z_values)
+        return filtered, method % self.lidar_height_min_z_m
+
+    def remove_lidar_ground_by_ransac(self, points, field_names):
+        if not points:
+            return points, "ransac_empty"
+        x_index = field_names.index("x")
+        y_index = field_names.index("y")
+        z_index = field_names.index("z")
+        leveled = []
+        candidates = []
+        for idx, point in enumerate(points):
+            xyz = self.rotate_lidar_to_level_frame(
+                float(point[x_index]),
+                float(point[y_index]),
+                float(point[z_index]),
+            )
+            leveled.append(xyz)
+            if self.lidar_ground_candidate_min_z <= xyz[2] <= self.lidar_ground_candidate_max_z:
+                candidates.append((idx, xyz))
+        self.lidar_last_z_stats = summarize_values([xyz[2] for xyz in leveled])
+
+        best_plane = None
+        best_inliers = 0
+        min_normal_z = math.cos(math.radians(self.lidar_ground_max_plane_tilt_deg))
+        if len(candidates) >= 3:
+            rng = random.Random(17)
+            for _ in range(max(1, self.lidar_ground_ransac_iterations)):
+                sample = rng.sample(candidates, 3)
+                plane = fit_plane_from_three(sample[0][1], sample[1][1], sample[2][1])
+                if plane is None or plane[2] < min_normal_z:
+                    continue
+                inliers = 0
+                for _, xyz in candidates:
+                    if plane_distance(plane, xyz) <= self.lidar_ground_distance_m:
+                        inliers += 1
+                if inliers > best_inliers:
+                    best_inliers = inliers
+                    best_plane = plane
+
+        if best_plane is not None and best_inliers >= self.lidar_ground_min_inliers:
+            filtered = [
+                point
+                for point, xyz in zip(points, leveled)
+                if plane_distance(best_plane, xyz) > self.lidar_ground_distance_m
+            ]
+            return filtered, "ransac_plane(inliers=%d)" % best_inliers
+
+        filtered = [point for point, xyz in zip(points, leveled) if xyz[2] > self.lidar_ground_fallback_max_z]
+        return filtered, "ransac_fallback_z(inliers=%d)" % best_inliers
+
+    def rotate_lidar_to_level_frame(self, x: float, y: float, z: float):
+        if not self.lidar_use_mount_correction:
+            return x, y, z
+        cr = math.cos(self.lidar_mount_roll_rad)
+        sr = math.sin(self.lidar_mount_roll_rad)
+        cp = math.cos(self.lidar_mount_pitch_rad)
+        sp = math.sin(self.lidar_mount_pitch_rad)
+        cy = math.cos(self.lidar_mount_yaw_rad)
+        sy = math.sin(self.lidar_mount_yaw_rad)
+
+        x1 = x
+        y1 = cr * y - sr * z
+        z1 = sr * y + cr * z
+
+        x2 = cp * x1 + sp * z1
+        y2 = y1
+        z2 = -sp * x1 + cp * z1
+
+        return cy * x2 - sy * y2, sy * x2 + cy * y2, z2
 
     def make_object_marker_array(self, msg) -> MarkerArray:
         markers = MarkerArray()
@@ -614,7 +950,33 @@ class BusLaneViolationNode:
         )
         object_count = 0
         visible_objects = 0
-        if self.latest_object_msg is not None:
+        object_source = str(self.bbox_object_config.get("object_source", "bbox_lidar")).lower()
+        if object_source == "bbox_lidar":
+            objects = self.estimate_bbox_objects_from_lidar(image.shape[1], image.shape[0], map_to_vehicle)
+            object_count = len(objects)
+            self.lidar_bbox_object_count = object_count
+            projected_objects = objects
+            apply_object_visibility_filter(projected_objects, self.projection_config)
+            if bool(self.violation_config.get("judge_in_image_projection", False)):
+                mark_bus_lane_violations_by_image_projection(
+                    projected_objects,
+                    self.hdmap_loader.bus_lanes,
+                    self.violation_config,
+                    map_to_vehicle,
+                    camera_position,
+                    vehicle_to_camera_rotation,
+                    self.projection_config,
+                    image.shape[1],
+                    image.shape[0],
+                )
+            else:
+                mark_bus_lane_violations(projected_objects, self.hdmap_loader.bus_lanes, self.violation_config, map_to_vehicle)
+            violation_count = sum(1 for obj in projected_objects if obj.get("bus_lane_violation", False))
+            visible_objects = draw_projected_objects(image, projected_objects, self.projection_config)
+            if violation_count:
+                draw_violation_banner(image, violation_count)
+                rospy.logwarn_throttle(1.0, "BUS LANE VIOLATION: %d lidar-bbox object(s) on bus lane", violation_count)
+        elif self.latest_object_msg is not None:
             objects = self.read_morai_objects(self.latest_object_msg)
             object_count = len(objects)
             projected_objects = project_objects(
@@ -627,7 +989,20 @@ class BusLaneViolationNode:
                 image.shape[0],
             )
             apply_object_visibility_filter(projected_objects, self.projection_config)
-            mark_bus_lane_violations(projected_objects, self.hdmap_loader.bus_lanes, self.violation_config, map_to_vehicle)
+            if bool(self.violation_config.get("judge_in_image_projection", False)):
+                mark_bus_lane_violations_by_image_projection(
+                    projected_objects,
+                    self.hdmap_loader.bus_lanes,
+                    self.violation_config,
+                    map_to_vehicle,
+                    camera_position,
+                    vehicle_to_camera_rotation,
+                    self.projection_config,
+                    image.shape[1],
+                    image.shape[0],
+                )
+            else:
+                mark_bus_lane_violations(projected_objects, self.hdmap_loader.bus_lanes, self.violation_config, map_to_vehicle)
             violation_count = sum(1 for obj in projected_objects if obj.get("bus_lane_violation", False))
             visible_objects = draw_projected_objects(image, projected_objects, self.projection_config)
             if violation_count:
@@ -659,6 +1034,294 @@ class BusLaneViolationNode:
         if image is None:
             return None
         return encode_debug_image(image_msg, image, text)
+
+    def make_object_bbox_debug_image(self, image_msg):
+        image = decode_compressed_image(image_msg)
+        if image is None:
+            rospy.logwarn_throttle(2.0, "Object bbox debug failed to decode image")
+            return None
+        if self.latest_bbox_msg is None:
+            return encode_debug_image(image_msg, image, "waiting for {}".format(self.topics.get("bbox", "/perception/object_bboxes")))
+
+        boxes = read_bbox_objects(self.latest_bbox_msg)
+        draw_bbox_debug_image(image, boxes)
+        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return None
+        out = CompressedImage()
+        out.header = image_msg.header
+        out.format = "jpeg"
+        out.data = encoded.tobytes()
+        return out
+
+    def make_bbox_lidar_points_debug_image(self, image_msg):
+        image = decode_compressed_image(image_msg)
+        if image is None:
+            rospy.logwarn_throttle(2.0, "BBox lidar points debug failed to decode image")
+            return None
+        if self.latest_bbox_msg is None:
+            return encode_debug_image(image_msg, image, "waiting for {}".format(self.topics.get("bbox", "/perception/object_bboxes")))
+        if self.latest_lidar_msg is None:
+            return encode_debug_image(image_msg, image, "waiting for preprocessed lidar")
+
+        boxes = read_bbox_objects(self.latest_bbox_msg)
+        if not boxes:
+            draw_bbox_lidar_points_debug_image(image, [], [], "boxes=0 matched_points=0")
+            return encode_plain_debug_image(image_msg, image)
+
+        lidar_frame = strip_slash(self.latest_lidar_msg.header.frame_id)
+        base_frame = strip_slash(self.frames.get("base", "base_link"))
+        lidar_to_vehicle, _source = self.lidar_to_vehicle_matrix(lidar_frame, base_frame)
+        if lidar_to_vehicle is None:
+            return encode_debug_image(image_msg, image, "missing lidar extrinsic {} -> {}".format(lidar_frame, base_frame))
+
+        camera_position = self.camera_position_in_vehicle()
+        vehicle_to_camera_rotation = self.vehicle_to_camera_mount_rotation()
+        fx, fy, cx, cy = camera_intrinsics(image.shape[1], image.shape[0], self.projection_config)
+        min_depth = float(self.lidar_projection_config.get("min_depth_m", 0.2))
+        max_depth = float(self.lidar_projection_config.get("max_depth_m", 120.0))
+        bbox_padding = int(self.bbox_object_config.get("bbox_padding_px", 0))
+        max_points = max(1, int(self.bbox_object_config.get("max_lidar_points", 50000)))
+
+        matches_by_box, projected_count, sampled_count = collect_lidar_points_inside_bboxes(
+            cloud_msg=self.latest_lidar_msg,
+            boxes=boxes,
+            image_width=image.shape[1],
+            image_height=image.shape[0],
+            lidar_to_vehicle=lidar_to_vehicle,
+            camera_position=camera_position,
+            vehicle_to_camera_rotation=vehicle_to_camera_rotation,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            bbox_padding=bbox_padding,
+            max_points=max_points,
+        )
+        title = "bbox lidar points | boxes={} projected={} sampled={} matched={}".format(
+            len(boxes),
+            projected_count,
+            sampled_count,
+            sum(len(points) for points in matches_by_box),
+        )
+        draw_bbox_lidar_points_debug_image(image, boxes, matches_by_box, title)
+        return encode_plain_debug_image(image_msg, image)
+
+    def make_lidar_projection_image(self, image_msg):
+        image = decode_compressed_image(image_msg)
+        if image is None:
+            rospy.logwarn_throttle(2.0, "Lidar projection failed to decode image")
+            return None
+        if self.latest_lidar_msg is None:
+            return encode_debug_image(image_msg, image, "waiting for preprocessed lidar")
+        if not hasattr(self, "tf_edges"):
+            return encode_debug_image(image_msg, image, "waiting for /tf")
+
+        lidar_frame = strip_slash(self.latest_lidar_msg.header.frame_id)
+        base_frame = strip_slash(self.frames.get("base", "base_link"))
+        lidar_to_vehicle, lidar_calib_source = self.lidar_to_vehicle_matrix(lidar_frame, base_frame)
+        if lidar_to_vehicle is None:
+            rospy.logwarn_throttle(2.0, "Lidar projection needs lidar extrinsic or TF path %s -> %s", lidar_frame, base_frame)
+            return encode_debug_image(image_msg, image, "missing lidar extrinsic {} -> {}".format(lidar_frame, base_frame))
+
+        camera_position = self.camera_position_in_vehicle()
+        vehicle_to_camera_rotation = self.vehicle_to_camera_mount_rotation()
+        if not self.lidar_projection_calib_logged:
+            self.lidar_projection_calib_logged = True
+            fx, fy, cx, cy = camera_intrinsics(image.shape[1], image.shape[0], self.projection_config)
+            rospy.loginfo(
+                "Lidar projection calibration | lidar_frame=%s base_frame=%s camera_frame=%s image=%dx%d fx=%.3f fy=%.3f cx=%.3f cy=%.3f camera_position_vehicle=[%.3f, %.3f, %.3f] lidar_to_vehicle=%s vehicle_to_camera_rotation=%s optical_axis='x=-mount_y,y=-mount_z,z=mount_x'",
+                lidar_frame,
+                base_frame,
+                self.camera_frame,
+                image.shape[1],
+                image.shape[0],
+                fx,
+                fy,
+                cx,
+                cy,
+                float(camera_position[0]),
+                float(camera_position[1]),
+                float(camera_position[2]),
+                "{} {}".format(lidar_calib_source, np.array2string(lidar_to_vehicle, precision=3, suppress_small=True)),
+                np.array2string(vehicle_to_camera_rotation, precision=3, suppress_small=True),
+            )
+        stats = draw_lidar_projection(
+            image=image,
+            cloud_msg=self.latest_lidar_msg,
+            lidar_to_vehicle=lidar_to_vehicle,
+            camera_position=camera_position,
+            vehicle_to_camera_rotation=vehicle_to_camera_rotation,
+            projection_config=self.projection_config,
+            lidar_projection_config=self.lidar_projection_config,
+        )
+        cv2.rectangle(image, (0, 34), (min(image.shape[1], 720), 68), (0, 0, 0), -1)
+        cv2.putText(
+            image,
+            "lidar projected={projected}/{sampled} frame={frame}".format(
+                projected=stats["projected"],
+                sampled=stats["sampled"],
+                frame=lidar_frame or "unknown",
+            ),
+            (10, 57),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return None
+        out = CompressedImage()
+        out.header = image_msg.header
+        out.format = "jpeg"
+        out.data = encoded.tobytes()
+        return out
+
+    def estimate_bbox_objects_from_lidar(self, width: int, height: int, map_to_vehicle: np.ndarray):
+        if self.latest_bbox_msg is None or self.latest_lidar_msg is None:
+            return []
+        boxes = read_bbox_objects(self.latest_bbox_msg)
+        if not boxes:
+            return []
+
+        lidar_frame = strip_slash(self.latest_lidar_msg.header.frame_id)
+        base_frame = strip_slash(self.frames.get("base", "base_link"))
+        lidar_to_vehicle, _source = self.lidar_to_vehicle_matrix(lidar_frame, base_frame)
+        if lidar_to_vehicle is None:
+            rospy.logwarn_throttle(2.0, "Cannot estimate bbox object positions: missing lidar extrinsic")
+            return []
+
+        camera_position = self.camera_position_in_vehicle()
+        vehicle_to_camera_rotation = self.vehicle_to_camera_mount_rotation()
+        fx, fy, cx, cy = camera_intrinsics(width, height, self.projection_config)
+        min_depth = float(self.lidar_projection_config.get("min_depth_m", 0.2))
+        max_depth = float(self.lidar_projection_config.get("max_depth_m", 120.0))
+        min_points = int(self.bbox_object_config.get("min_lidar_points_in_bbox", 5))
+        bbox_padding = int(self.bbox_object_config.get("bbox_padding_px", 0))
+        max_points = max(1, int(self.bbox_object_config.get("max_lidar_points", 50000)))
+
+        matches_by_box, _projected_count, _sampled_count = collect_lidar_points_inside_bboxes(
+            cloud_msg=self.latest_lidar_msg,
+            boxes=boxes,
+            image_width=width,
+            image_height=height,
+            lidar_to_vehicle=lidar_to_vehicle,
+            camera_position=camera_position,
+            vehicle_to_camera_rotation=vehicle_to_camera_rotation,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            bbox_padding=bbox_padding,
+            max_points=max_points,
+        )
+
+        vehicle_to_map = np.linalg.inv(map_to_vehicle)
+        objects = []
+        for box, matches in zip(boxes, matches_by_box):
+            if len(matches) < min_points:
+                continue
+            points = [match["vehicle"] for match in matches]
+            pixels = [match["pixel"] for match in matches]
+            vehicle_point = np.median(np.asarray(points, dtype=float), axis=0)
+            map_point = (vehicle_to_map @ np.array([vehicle_point[0], vehicle_point[1], vehicle_point[2], 1.0], dtype=float))[:3]
+            center_pixel = np.median(np.asarray([[p[0], p[1]] for p in pixels], dtype=float), axis=0) if pixels else None
+            vehicle_point_pixel, vehicle_point_optical = project_vehicle_point_to_pixel(
+                vehicle_point,
+                camera_position,
+                vehicle_to_camera_rotation,
+                fx,
+                fy,
+                cx,
+                cy,
+                width,
+                height,
+                min_depth,
+                max_depth,
+            )
+            debug = {
+                "vehicle": vehicle_point,
+                "pixel": [float(center_pixel[0]), float(center_pixel[1])] if center_pixel is not None else None,
+                "optical": vehicle_point_optical,
+                "in_front": vehicle_point_pixel is not None or float(vehicle_point_optical[2]) > min_depth,
+                "in_image": vehicle_point_pixel is not None,
+            }
+            obj = {
+                "id": str(box["id"]),
+                "name": self.bbox_object_config.get("default_name", "vehicle"),
+                "group": "bbox_lidar",
+                "type": str(box.get("type", 0)),
+                "heading": 0.0,
+                "velocity": 0.0,
+                "size": self.projection_config.get("object_default_size_xyz", [4.5, 2.0, 1.7]),
+                "point": (float(map_point[0]), float(map_point[1]), float(map_point[2])),
+                "vehicle_point": (float(vehicle_point[0]), float(vehicle_point[1]), float(vehicle_point[2])),
+                "vehicle_point_pixel": (
+                    (float(vehicle_point_pixel[0]), float(vehicle_point_pixel[1])) if vehicle_point_pixel is not None else None
+                ),
+                "bbox_2d": box["bbox_2d"],
+                "debug": debug,
+                "vehicle_distance_xy": float(np.linalg.norm(vehicle_point[:2])),
+                "lidar_points_in_bbox": len(points),
+                "visible_for_judgement": True,
+            }
+            objects.append(obj)
+
+        rospy.loginfo_throttle(
+            1.0,
+            "bbox_lidar_objects: boxes=%d valid=%d min_points=%d lidar_frame=%s",
+            len(boxes),
+            len(objects),
+            min_points,
+            lidar_frame,
+        )
+        if objects:
+            sample = objects[0]
+            rospy.loginfo_throttle(
+                1.0,
+                "bbox_lidar_object_sample: id=%s bbox=%s vehicle_xyz=(%.2f, %.2f, %.2f) map_xyz=(%.2f, %.2f, %.2f) lidar_points=%d",
+                sample.get("id", ""),
+                sample.get("bbox_2d"),
+                sample["vehicle_point"][0],
+                sample["vehicle_point"][1],
+                sample["vehicle_point"][2],
+                sample["point"][0],
+                sample["point"][1],
+                sample["point"][2],
+                sample.get("lidar_points_in_bbox", 0),
+            )
+        return objects
+
+    def lidar_to_vehicle_matrix(self, lidar_frame: str, base_frame: str):
+        if not bool(self.lidar_extrinsic_config.get("use_tf_lidar_transform", True)):
+            return self.manual_lidar_to_vehicle_matrix(), "manual_lidar_extrinsic"
+
+        lidar_to_vehicle = self.lookup_transform_matrix(lidar_frame, base_frame)
+        if lidar_to_vehicle is not None:
+            return lidar_to_vehicle, "tf"
+        if lidar_frame == base_frame or not lidar_frame:
+            return np.eye(4, dtype=float), "identity_same_frame"
+        if self.lidar_extrinsic_config:
+            return self.manual_lidar_to_vehicle_matrix(), "manual_lidar_extrinsic_fallback"
+        return None, "missing"
+
+    def manual_lidar_to_vehicle_matrix(self):
+        xyz = self.lidar_extrinsic_config.get("position_xyz", [0.0, 0.0, 0.0])
+        rot_zyx = self.lidar_extrinsic_config.get("rotation_zyx_deg", [0.0, 0.0, 0.0])
+        matrix = np.eye(4, dtype=float)
+        matrix[:3, :3] = eul2rotm_zyx_deg(
+            float(rot_zyx[0]),
+            float(rot_zyx[1]),
+            float(rot_zyx[2]),
+        )
+        matrix[:3, 3] = np.asarray(xyz, dtype=float)
+        return matrix
 
     def maybe_save_projection_debug_text(
         self,
@@ -868,6 +1531,17 @@ def encode_debug_image(image_msg, image: np.ndarray, text: str):
     return out
 
 
+def encode_plain_debug_image(image_msg, image: np.ndarray):
+    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not ok:
+        return None
+    out = CompressedImage()
+    out.header = image_msg.header
+    out.format = "jpeg"
+    out.data = encoded.tobytes()
+    return out
+
+
 def draw_lane_projection(
     image: np.ndarray,
     lanes: Sequence[BusLaneGeometry],
@@ -884,17 +1558,23 @@ def draw_lane_projection(
     fill_alpha = float(config.get("lane_fill_alpha", 0.22))
     polygon_thickness = int(config.get("polygon_thickness", 8))
     centerline_thickness = int(config.get("centerline_thickness", 12))
+    draw_lane_vehicle_vertices = bool(config.get("draw_lane_vehicle_vertices", False))
+    lane_label_lanes = int(config.get("lane_vehicle_label_lanes", 3))
+    lane_label_points = int(config.get("lane_vehicle_label_points", 4))
     projection_mode = str(config.get("projection_mode", "bbox")).lower()
     draw_centerline = bool(config.get("draw_centerline", False))
     max_projection_distance = float(config.get("max_projection_distance_m", 120.0))
     drawn = 0
+    lane_vehicle_lines = []
     for lane in sorted(lanes, key=lambda item: lane_distance_in_vehicle(item, map_to_vehicle, lane_z)):
         if lane_distance_in_vehicle(lane, map_to_vehicle, lane_z) > max_projection_distance:
             continue
-        bbox_pixels = project_polyline(
-            bbox_corners(lane.polygon),
+        lane_polygon_vehicle = map_points_to_vehicle_points(lane.polygon, lane_z, map_to_vehicle)
+        lane_bbox_vehicle = map_points_to_vehicle_points(bbox_corners(lane.polygon), lane_z, map_to_vehicle)
+        lane_centerline_vehicle = map_points_to_vehicle_points(lane.centerline, lane_z, map_to_vehicle)
+        bbox_pixels = project_vehicle_polyline(
+            lane_bbox_vehicle,
             lane_z,
-            map_to_vehicle,
             camera_position,
             vehicle_to_camera_rotation,
             fx,
@@ -909,10 +1589,9 @@ def draw_lane_projection(
             draw_projected_polygon_overlay(image, bbox_pixels, fill_alpha, outline_thickness)
             lane_drawn = any(pixel is not None for pixel in bbox_pixels)
         if projection_mode == "polygon":
-            polygon_pixels = project_polyline(
-                lane.polygon,
+            polygon_pixels = project_vehicle_polyline(
+                lane_polygon_vehicle,
                 lane_z,
-                map_to_vehicle,
                 camera_position,
                 vehicle_to_camera_rotation,
                 fx,
@@ -927,10 +1606,9 @@ def draw_lane_projection(
                 draw_projected_segments(image, polygon_pixels, (0, 0, 255), polygon_thickness)
                 lane_drawn = any(pixel is not None for pixel in polygon_pixels) or lane_drawn
         if draw_centerline:
-            center_pixels = project_polyline(
-                lane.centerline,
+            center_pixels = project_vehicle_polyline(
+                lane_centerline_vehicle,
                 lane_z,
-                map_to_vehicle,
                 camera_position,
                 vehicle_to_camera_rotation,
                 fx,
@@ -944,13 +1622,19 @@ def draw_lane_projection(
             draw_projected_segments(image, center_pixels, (0, 0, 255), centerline_thickness)
             lane_drawn = any(pixel is not None for pixel in center_pixels) or lane_drawn
         if lane_drawn:
+            if draw_lane_vehicle_vertices and len(lane_vehicle_lines) < lane_label_lanes:
+                label_points = lane.polygon if projection_mode == "polygon" else bbox_corners(lane.polygon)
+                lane_vehicle_lines.append(
+                    format_lane_vehicle_vertex_line(lane, label_points, lane_z, map_to_vehicle, lane_label_points)
+                )
             drawn += 1
             if drawn >= max_lanes:
                 break
-    cv2.rectangle(image, (0, 0), (min(width, 520), 34), (0, 0, 0), -1)
+    header_height = 34 + (22 * len(lane_vehicle_lines) if lane_vehicle_lines else 0)
+    cv2.rectangle(image, (0, 0), (min(width, 900), min(height, header_height)), (0, 0, 0), -1)
     cv2.putText(
         image,
-        "HD map bbox projection | drawn {} | cam_pos {:.1f},{:.1f},{:.1f}".format(
+        "vehicle-frame HD polygon projection | drawn {} | cam_pos {:.1f},{:.1f},{:.1f}".format(
             drawn,
             float(camera_position[0]),
             float(camera_position[1]),
@@ -963,6 +1647,109 @@ def draw_lane_projection(
         1,
         cv2.LINE_AA,
     )
+    for index, text in enumerate(lane_vehicle_lines):
+        cv2.putText(
+            image,
+            text[:145],
+            (10, 48 + index * 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+
+def draw_lidar_projection(
+    image: np.ndarray,
+    cloud_msg: PointCloud2,
+    lidar_to_vehicle: np.ndarray,
+    camera_position: np.ndarray,
+    vehicle_to_camera_rotation: np.ndarray,
+    projection_config: Dict,
+    lidar_projection_config: Dict,
+):
+    height, width = image.shape[:2]
+    fx, fy, cx, cy = camera_intrinsics(width, height, projection_config)
+    field_names = [field.name for field in cloud_msg.fields]
+    stats = {"sampled": 0, "projected": 0}
+    if not all(name in field_names for name in ("x", "y", "z")):
+        return stats
+
+    x_index = field_names.index("x")
+    y_index = field_names.index("y")
+    z_index = field_names.index("z")
+    max_points = max(1, int(lidar_projection_config.get("max_points", 12000)))
+    point_radius = max(1, int(lidar_projection_config.get("point_radius", 2)))
+    min_depth = float(lidar_projection_config.get("min_depth_m", 0.2))
+    max_depth = float(lidar_projection_config.get("max_depth_m", 120.0))
+    color_mode = str(lidar_projection_config.get("color_mode", "depth")).lower()
+
+    total_points = int(cloud_msg.width) * int(cloud_msg.height)
+    step = max(1, int(math.ceil(total_points / float(max_points)))) if total_points > 0 else 1
+    for index, point in enumerate(pc2.read_points(cloud_msg, field_names=field_names, skip_nans=True)):
+        if index % step != 0:
+            continue
+        stats["sampled"] += 1
+        p_lidar = np.array([float(point[x_index]), float(point[y_index]), float(point[z_index]), 1.0], dtype=float)
+        p_vehicle = (lidar_to_vehicle @ p_lidar)[:3]
+        p_camera_shift = p_vehicle - camera_position
+        p_camera_mount = vehicle_to_camera_rotation @ p_camera_shift
+        p_optical = camera_mount_to_optical(p_camera_mount)
+        x_opt, y_opt, z_opt = p_optical
+        if z_opt <= min_depth or z_opt > max_depth:
+            continue
+        u = fx * x_opt / z_opt + cx
+        v = fy * y_opt / z_opt + cy
+        if not (0 <= u < width and 0 <= v < height):
+            continue
+        cv2.circle(
+            image,
+            (int(round(u)), int(round(v))),
+            point_radius,
+            lidar_projection_color(z_opt, min_depth, max_depth, color_mode),
+            -1,
+            cv2.LINE_AA,
+        )
+        stats["projected"] += 1
+    return stats
+
+
+def format_lane_vehicle_vertex_line(
+    lane: BusLaneGeometry,
+    map_points: Sequence[Point2D],
+    z_map: float,
+    map_to_vehicle: np.ndarray,
+    max_points: int,
+) -> str:
+    if max_points <= 0:
+        return "lane {} vehicle:".format(lane.lane_id)
+    points = list(map_points)
+    if len(points) > max_points:
+        indexes = [round(i * (len(points) - 1) / float(max_points - 1)) for i in range(max_points)] if max_points > 1 else [0]
+        points = [points[int(index)] for index in indexes]
+    values = []
+    for point in points:
+        p_map = np.array([float(point[0]), float(point[1]), z_map, 1.0], dtype=float)
+        p_vehicle = (map_to_vehicle @ p_map)[:3]
+        values.append("({:.1f},{:.1f})".format(float(p_vehicle[0]), float(p_vehicle[1])))
+    return "lane {} vehicle vertices: {}".format(lane.lane_id, " ".join(values))
+
+
+def lidar_projection_color(depth: float, min_depth: float, max_depth: float, color_mode: str):
+    if color_mode != "depth":
+        return (0, 255, 255)
+    ratio = max(0.0, min(1.0, (depth - min_depth) / max(1e-6, max_depth - min_depth)))
+    near = np.array([0, 0, 255], dtype=float)
+    mid = np.array([0, 255, 255], dtype=float)
+    far = np.array([255, 80, 0], dtype=float)
+    if ratio < 0.5:
+        alpha = ratio / 0.5
+        color = near * (1.0 - alpha) + mid * alpha
+    else:
+        alpha = (ratio - 0.5) / 0.5
+        color = mid * (1.0 - alpha) + far * alpha
+    return tuple(int(v) for v in color)
 
 
 def camera_intrinsics(width: int, height: int, config: Dict):
@@ -1174,6 +1961,44 @@ def project_polyline(
     return pixels
 
 
+def map_points_to_vehicle_points(points: Sequence[Point2D], z_map: float, map_to_vehicle: np.ndarray) -> List[np.ndarray]:
+    vehicle_points = []
+    for x, y in points:
+        p_map = np.array([float(x), float(y), z_map, 1.0], dtype=float)
+        vehicle_points.append((map_to_vehicle @ p_map)[:3])
+    return vehicle_points
+
+
+def project_vehicle_polyline(
+    vehicle_points: Sequence[np.ndarray],
+    _z_vehicle_unused: float,
+    camera_position: np.ndarray,
+    vehicle_to_camera_rotation: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+):
+    pixels = []
+    for p_vehicle in vehicle_points:
+        p_camera_shift = np.asarray(p_vehicle, dtype=float) - camera_position
+        p_camera_mount = vehicle_to_camera_rotation @ p_camera_shift
+        p_optical = camera_mount_to_optical(p_camera_mount)
+        x_opt, y_opt, z_opt = p_optical
+        if z_opt <= 0.2:
+            pixels.append(None)
+            continue
+        u = fx * x_opt / z_opt + cx
+        v = fy * y_opt / z_opt + cy
+        if -width <= u <= width * 2 and -height <= v <= height * 2:
+            pixels.append((int(round(u)), int(round(v))))
+        else:
+            pixels.append(None)
+    return pixels
+
+
 def camera_mount_to_optical(point: np.ndarray) -> np.ndarray:
     return np.array([-point[1], -point[2], point[0]], dtype=float)
 
@@ -1201,6 +2026,9 @@ def project_objects(objects: Sequence[Dict], map_to_vehicle: np.ndarray, camera_
 def draw_projected_objects(image: np.ndarray, projected_objects: Sequence[Dict], config: Dict) -> int:
     height, width = image.shape[:2]
     draw_bbox = bool(config.get("draw_object_2d_bbox", True))
+    draw_position = bool(config.get("draw_object_vehicle_position", True)) or bool(config.get("draw_object_global_position", False))
+    draw_vehicle_point_projection = bool(config.get("draw_object_vehicle_point_projection", True))
+    position_precision = max(0, int(config.get("object_global_position_precision", 2)))
     visible = 0
     for index, item in enumerate(projected_objects):
         if not bool(item.get("visible_for_judgement", True)):
@@ -1213,12 +2041,85 @@ def draw_projected_objects(image: np.ndarray, projected_objects: Sequence[Dict],
             x1, y1, x2, y2 = bbox
             cv2.rectangle(image, (x1, y1), (x2, y2), (0, 0, 0), 4, cv2.LINE_AA)
             cv2.rectangle(image, (x1, y1), (x2, y2), box_color, 3 if is_violation else 2, cv2.LINE_AA)
+            if draw_position and not draw_vehicle_point_projection:
+                draw_object_position_label(image, item, (x1, y1), position_precision)
             visible += 1
         if bbox is None:
             pixel = debug["pixel"]
             if pixel is not None:
+                if draw_position and not draw_vehicle_point_projection:
+                    draw_object_position_label(image, item, (int(pixel[0]), int(pixel[1])), position_precision)
                 visible += 1
+        if draw_vehicle_point_projection:
+            if draw_vehicle_point_marker(image, item, config, position_precision):
+                visible += 1 if bbox is None else 0
     return visible
+
+
+def draw_vehicle_point_marker(image: np.ndarray, item: Dict, config: Dict, precision: int) -> bool:
+    pixel = item.get("vehicle_point_pixel")
+    if pixel is None:
+        debug = item.get("debug", {})
+        vehicle_point = item.get("vehicle_point")
+        if vehicle_point is None:
+            vehicle_point = debug.get("vehicle")
+        pixel = debug.get("pixel") if vehicle_point is not None else None
+    if pixel is None or len(pixel) < 2:
+        return False
+
+    height, width = image.shape[:2]
+    u = int(round(float(pixel[0])))
+    v = int(round(float(pixel[1])))
+    if not (0 <= u < width and 0 <= v < height):
+        return False
+
+    is_violation = bool(item.get("bus_lane_violation", False))
+    color = (0, 0, 255) if is_violation else (0, 255, 255)
+    radius = max(4, int(config.get("object_vehicle_point_radius_px", 7)))
+    cv2.circle(image, (u, v), radius + 3, (0, 0, 0), -1, cv2.LINE_AA)
+    cv2.circle(image, (u, v), radius, color, 2, cv2.LINE_AA)
+    cv2.line(image, (u - radius - 4, v), (u + radius + 4, v), color, 2, cv2.LINE_AA)
+    cv2.line(image, (u, v - radius - 4), (u, v + radius + 4), color, 2, cv2.LINE_AA)
+    if bool(config.get("draw_object_vehicle_position", True)):
+        draw_object_position_label(image, item, (u + radius + 8, v + radius + 8), precision)
+    return True
+
+
+def draw_object_position_label(image: np.ndarray, item: Dict, anchor: Tuple[int, int], precision: int):
+    vehicle_point = item.get("vehicle_point")
+    if vehicle_point is None:
+        vehicle_point = item.get("debug", {}).get("vehicle")
+    if vehicle_point is None or len(vehicle_point) < 3:
+        return
+    fmt = "{:." + str(precision) + "f}"
+    text = "veh=({},{},{})".format(
+        fmt.format(float(vehicle_point[0])),
+        fmt.format(float(vehicle_point[1])),
+        fmt.format(float(vehicle_point[2])),
+    )
+    judgement_point = item.get("judgement_point_xy")
+    if judgement_point is not None and len(judgement_point) >= 2:
+        text += " judge=({},{})".format(fmt.format(float(judgement_point[0])), fmt.format(float(judgement_point[1])))
+    if "lidar_points_in_bbox" in item:
+        text += " pts={}".format(item.get("lidar_points_in_bbox", 0))
+
+    x, y = anchor
+    x = max(4, min(image.shape[1] - 4, int(x)))
+    y = max(18, int(y) - 8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.45
+    thickness = 1
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+    x2 = min(image.shape[1] - 2, x + tw + 8)
+    if x2 - x < tw + 8:
+        x = max(2, image.shape[1] - tw - 10)
+        x2 = image.shape[1] - 2
+    y1 = max(2, y - th - baseline - 4)
+    y2 = min(image.shape[0] - 2, y + baseline + 4)
+    overlay = image.copy()
+    cv2.rectangle(overlay, (x, y1), (x2, y2), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.55, image, 0.45, 0.0, image)
+    cv2.putText(image, text, (x + 4, y), font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
 
 
 def apply_object_visibility_filter(projected_objects: Sequence[Dict], config: Dict):
@@ -1285,7 +2186,7 @@ def draw_violation_banner(image: np.ndarray, violation_count: int):
     cv2.rectangle(image, (0, height - 44), (width, height), (0, 0, 180), -1)
     cv2.putText(
         image,
-        "BUS LANE VIOLATION: 2015_Kia_K5 on designated lane ({})".format(violation_count),
+        "BUS LANE VIOLATION: 2016_Hyundai_Ioniq on designated lane ({})".format(violation_count),
         (10, height - 16),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.72,
@@ -1301,19 +2202,24 @@ def mark_bus_lane_violations(
     violation_config: Dict,
     map_to_vehicle: Optional[np.ndarray] = None,
 ):
-    target_names = {str(name) for name in violation_config.get("target_object_names", ["2015_Kia_K5"])}
+    target_names = {str(name) for name in violation_config.get("target_object_names", ["2016_Hyundai_Ioniq"])}
     use_vehicle_frame = bool(violation_config.get("judge_in_vehicle_frame", True)) and map_to_vehicle is not None
+    check_all_bbox_lidar = bool(violation_config.get("check_all_bbox_lidar_objects", True))
     for obj in objects:
         obj["bus_lane_violation"] = False
         obj["bus_lane_violation_lane_id"] = ""
         obj["bus_lane_violation_frame"] = "vehicle" if use_vehicle_frame else "map"
         if not bool(obj.get("visible_for_judgement", True)):
             continue
-        if obj.get("name", "") not in target_names:
+        if obj.get("name", "") not in target_names and not (check_all_bbox_lidar and obj.get("group") == "bbox_lidar"):
             continue
         x, y, _z = obj["point"]
         if use_vehicle_frame:
-            object_xy = transform_map_xy_to_vehicle_xy((x, y), map_to_vehicle)
+            vehicle_point = obj.get("vehicle_point")
+            if vehicle_point is not None and len(vehicle_point) >= 2:
+                object_xy = (float(vehicle_point[0]), float(vehicle_point[1]))
+            else:
+                object_xy = transform_map_xy_to_vehicle_xy((x, y), map_to_vehicle)
         else:
             object_xy = (x, y)
         obj["judgement_point_xy"] = object_xy
@@ -1323,6 +2229,92 @@ def mark_bus_lane_violations(
             else:
                 lane_polygon = lane.polygon
             if point_in_polygon(object_xy, lane_polygon):
+                obj["bus_lane_violation"] = True
+                obj["bus_lane_violation_lane_id"] = lane.lane_id
+                break
+
+
+def mark_bus_lane_violations_by_image_projection(
+    objects: Sequence[Dict],
+    bus_lanes: Sequence[BusLaneGeometry],
+    violation_config: Dict,
+    map_to_vehicle: np.ndarray,
+    camera_position: np.ndarray,
+    vehicle_to_camera_rotation: np.ndarray,
+    projection_config: Dict,
+    width: int,
+    height: int,
+):
+    target_names = {str(name) for name in violation_config.get("target_object_names", ["2016_Hyundai_Ioniq"])}
+    check_all_bbox_lidar = bool(violation_config.get("check_all_bbox_lidar_objects", True))
+    fx, fy, cx, cy = camera_intrinsics(width, height, projection_config)
+    lane_z = float(projection_config.get("lane_z_m", 0.0))
+    min_depth = float(projection_config.get("image_judge_min_depth_m", 0.2))
+    max_depth = float(projection_config.get("image_judge_max_depth_m", projection_config.get("max_projection_distance_m", 120.0)))
+    max_lane_distance = float(projection_config.get("max_projection_distance_m", 120.0))
+
+    projected_lane_polygons = []
+    for lane in bus_lanes:
+        if lane_distance_in_vehicle(lane, map_to_vehicle, lane_z) > max_lane_distance:
+            continue
+        lane_polygon_vehicle = map_points_to_vehicle_points(lane.polygon, lane_z, map_to_vehicle)
+        lane_pixels = project_vehicle_polyline(
+            lane_polygon_vehicle,
+            lane_z,
+            camera_position,
+            vehicle_to_camera_rotation,
+            fx,
+            fy,
+            cx,
+            cy,
+            width,
+            height,
+        )
+        polygon_pixels = [(float(pixel[0]), float(pixel[1])) for pixel in lane_pixels if pixel is not None]
+        if len(polygon_pixels) >= 3:
+            projected_lane_polygons.append((lane, polygon_pixels))
+
+    for obj in objects:
+        obj["bus_lane_violation"] = False
+        obj["bus_lane_violation_lane_id"] = ""
+        obj["bus_lane_violation_frame"] = "image_projection"
+        obj["judgement_point_pixel"] = None
+        if not bool(obj.get("visible_for_judgement", True)):
+            continue
+        if obj.get("name", "") not in target_names and not (check_all_bbox_lidar and obj.get("group") == "bbox_lidar"):
+            continue
+
+        object_pixel = obj.get("vehicle_point_pixel")
+        if object_pixel is None:
+            vehicle_point = obj.get("vehicle_point")
+            if vehicle_point is None:
+                debug = obj.get("debug", {})
+                vehicle_point = debug.get("vehicle")
+            if vehicle_point is not None and len(vehicle_point) >= 3:
+                object_pixel, _optical = project_vehicle_point_to_pixel(
+                    np.asarray(vehicle_point, dtype=float),
+                    camera_position,
+                    vehicle_to_camera_rotation,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    width,
+                    height,
+                    min_depth,
+                    max_depth,
+                )
+        if object_pixel is None or len(object_pixel) < 2:
+            continue
+
+        object_pixel_xy = (float(object_pixel[0]), float(object_pixel[1]))
+        obj["judgement_point_pixel"] = object_pixel_xy
+        vehicle_point = obj.get("vehicle_point")
+        if vehicle_point is not None and len(vehicle_point) >= 2:
+            obj["judgement_point_xy"] = (float(vehicle_point[0]), float(vehicle_point[1]))
+
+        for lane, lane_polygon_pixels in projected_lane_polygons:
+            if point_in_polygon(object_pixel_xy, lane_polygon_pixels):
                 obj["bus_lane_violation"] = True
                 obj["bus_lane_violation_lane_id"] = lane.lane_id
                 break
@@ -1344,6 +2336,213 @@ def read_object_name(obj, fallback: str = "") -> str:
         if value not in (None, ""):
             return str(value)
     return str(fallback)
+
+
+def read_bbox_objects(msg) -> List[Dict]:
+    boxes = []
+    raw_objects = getattr(msg, "boxes", getattr(msg, "objects", []))
+    for index, obj in enumerate(raw_objects):
+        bbox = getattr(obj, "stBBox", getattr(obj, "bbox", obj))
+        x = int(getattr(bbox, "nPosX", getattr(bbox, "posX", 0)))
+        y = int(getattr(bbox, "nPosY", getattr(bbox, "posY", 0)))
+        width = int(getattr(bbox, "nWidth", getattr(bbox, "width", 0)))
+        height = int(getattr(bbox, "nHeight", getattr(bbox, "height", 0)))
+        if width <= 0 or height <= 0:
+            continue
+        boxes.append({
+            "id": int(getattr(obj, "bVehId", getattr(obj, "vehId", index + 1))),
+            "type": int(getattr(obj, "bVehType", getattr(obj, "vehType", 0))),
+            "confidence": float(getattr(obj, "bVehConfidence", getattr(obj, "vehConfidence", 0.0))),
+            "bbox_2d": (x, y, x + width, y + height),
+        })
+    return boxes
+
+
+def draw_bbox_debug_image(image: np.ndarray, boxes: Sequence[Dict]):
+    height, width = image.shape[:2]
+    for box in boxes:
+        x1, y1, x2, y2 = expand_bbox(box["bbox_2d"], 0, width, height)
+        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 255, 255), 2, cv2.LINE_AA)
+        label = "id={} type={} conf={:.0f}".format(box.get("id", 0), box.get("type", 0), box.get("confidence", 0.0))
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = 0.45
+        thickness = 1
+        (tw, th), baseline = cv2.getTextSize(label, font, scale, thickness)
+        label_x = max(2, min(width - tw - 8, x1))
+        label_y = max(th + baseline + 4, y1 - 5)
+        overlay = image.copy()
+        cv2.rectangle(
+            overlay,
+            (label_x, label_y - th - baseline - 4),
+            (label_x + tw + 8, label_y + baseline + 3),
+            (0, 0, 0),
+            -1,
+        )
+        cv2.addWeighted(overlay, 0.55, image, 0.45, 0.0, image)
+        cv2.putText(image, label, (label_x + 4, label_y), font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+    cv2.rectangle(image, (0, 0), (min(width, 620), 34), (0, 0, 0), -1)
+    cv2.putText(
+        image,
+        "/perception/object_bboxes | boxes={}".format(len(boxes)),
+        (10, 23),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+
+def collect_lidar_points_inside_bboxes(
+    cloud_msg: PointCloud2,
+    boxes: Sequence[Dict],
+    image_width: int,
+    image_height: int,
+    lidar_to_vehicle: np.ndarray,
+    camera_position: np.ndarray,
+    vehicle_to_camera_rotation: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    min_depth: float,
+    max_depth: float,
+    bbox_padding: int,
+    max_points: int,
+):
+    matches_by_box = [[] for _ in boxes]
+    field_names = [field.name for field in cloud_msg.fields]
+    if not all(name in field_names for name in ("x", "y", "z")):
+        return matches_by_box, 0, 0
+
+    expanded_boxes = [expand_bbox(box["bbox_2d"], bbox_padding, image_width, image_height) for box in boxes]
+    x_index = field_names.index("x")
+    y_index = field_names.index("y")
+    z_index = field_names.index("z")
+    total_points = int(cloud_msg.width) * int(cloud_msg.height)
+    step = max(1, int(math.ceil(total_points / float(max_points)))) if total_points > 0 else 1
+    sampled_count = 0
+    projected_count = 0
+
+    for index, point in enumerate(pc2.read_points(cloud_msg, field_names=field_names, skip_nans=True)):
+        if index % step != 0:
+            continue
+        sampled_count += 1
+        p_lidar = np.array([float(point[x_index]), float(point[y_index]), float(point[z_index]), 1.0], dtype=float)
+        p_vehicle = (lidar_to_vehicle @ p_lidar)[:3]
+        pixel, optical = project_vehicle_point_to_pixel(
+            p_vehicle,
+            camera_position,
+            vehicle_to_camera_rotation,
+            fx,
+            fy,
+            cx,
+            cy,
+            image_width,
+            image_height,
+            min_depth,
+            max_depth,
+        )
+        if pixel is None:
+            continue
+        projected_count += 1
+        px, py = pixel
+        for box_index, bbox in enumerate(expanded_boxes):
+            if bbox_contains(bbox, px, py):
+                matches_by_box[box_index].append({
+                    "pixel": (float(px), float(py)),
+                    "vehicle": p_vehicle,
+                    "depth": float(optical[2]),
+                })
+    return matches_by_box, projected_count, sampled_count
+
+
+def draw_bbox_lidar_points_debug_image(
+    image: np.ndarray,
+    boxes: Sequence[Dict],
+    matches_by_box: Sequence[Sequence[Dict]],
+    title: str,
+):
+    height, width = image.shape[:2]
+    for box, matches in zip(boxes, matches_by_box):
+        x1, y1, x2, y2 = expand_bbox(box["bbox_2d"], 0, width, height)
+        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 255, 255), 2, cv2.LINE_AA)
+        for match in matches:
+            px, py = match["pixel"]
+            cv2.circle(image, (int(round(px)), int(round(py))), 3, (0, 0, 255), -1, cv2.LINE_AA)
+            cv2.circle(image, (int(round(px)), int(round(py))), 1, (255, 255, 255), -1, cv2.LINE_AA)
+        label = "id={} pts={}".format(box.get("id", 0), len(matches))
+        draw_small_label(image, label, (x1, y1))
+
+        if matches:
+            vehicle_points = np.asarray([match["vehicle"] for match in matches], dtype=float)
+            median = np.median(vehicle_points, axis=0)
+            draw_small_label(
+                image,
+                "veh=({:.1f},{:.1f},{:.1f})".format(float(median[0]), float(median[1]), float(median[2])),
+                (x1, min(height - 4, y2 + 18)),
+            )
+
+    cv2.rectangle(image, (0, 0), (min(width, 760), 34), (0, 0, 0), -1)
+    cv2.putText(image, title[:110], (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def draw_small_label(image: np.ndarray, text: str, anchor: Tuple[int, int]):
+    height, width = image.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.43
+    thickness = 1
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+    x = max(2, min(width - tw - 8, int(anchor[0])))
+    y = max(th + baseline + 4, min(height - 4, int(anchor[1]) - 5))
+    overlay = image.copy()
+    cv2.rectangle(overlay, (x, y - th - baseline - 4), (x + tw + 8, y + baseline + 3), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.55, image, 0.45, 0.0, image)
+    cv2.putText(image, text, (x + 4, y), font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+
+def expand_bbox(bbox, padding: int, width: int, height: int):
+    x1, y1, x2, y2 = bbox
+    return (
+        max(0, int(x1) - padding),
+        max(0, int(y1) - padding),
+        min(width - 1, int(x2) + padding),
+        min(height - 1, int(y2) + padding),
+    )
+
+
+def bbox_contains(bbox, x: float, y: float) -> bool:
+    x1, y1, x2, y2 = bbox
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def project_vehicle_point_to_pixel(
+    p_vehicle: np.ndarray,
+    camera_position: np.ndarray,
+    vehicle_to_camera_rotation: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+    min_depth: float,
+    max_depth: float,
+):
+    p_camera_shift = p_vehicle - camera_position
+    p_camera_mount = vehicle_to_camera_rotation @ p_camera_shift
+    p_optical = camera_mount_to_optical(p_camera_mount)
+    x_opt, y_opt, z_opt = p_optical
+    if z_opt <= min_depth or z_opt > max_depth:
+        return None, p_optical
+    u = fx * x_opt / z_opt + cx
+    v = fy * y_opt / z_opt + cy
+    if not (0 <= u < width and 0 <= v < height):
+        return None, p_optical
+    return (float(u), float(v)), p_optical
 
 
 def point_in_polygon(point: Point2D, polygon: Sequence[Point2D]) -> bool:
@@ -1434,6 +2633,40 @@ def vector_magnitude(value) -> float:
         z = to_float(getattr(value, "z", 0.0), 0.0)
         return float(math.sqrt(x * x + y * y + z * z))
     return to_float(value, 0.0)
+
+
+def summarize_values(values: Sequence[float]) -> str:
+    if not values:
+        return "empty"
+    arr = np.asarray(values, dtype=float)
+    return "min=%.2f p10=%.2f med=%.2f p90=%.2f max=%.2f" % (
+        float(np.min(arr)),
+        float(np.percentile(arr, 10)),
+        float(np.percentile(arr, 50)),
+        float(np.percentile(arr, 90)),
+        float(np.max(arr)),
+    )
+
+
+def fit_plane_from_three(p0, p1, p2):
+    ux, uy, uz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+    vx, vy, vz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+    nx = uy * vz - uz * vy
+    ny = uz * vx - ux * vz
+    nz = ux * vy - uy * vx
+    norm = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if norm < 1e-6:
+        return None
+    nx, ny, nz = nx / norm, ny / norm, nz / norm
+    if nz < 0.0:
+        nx, ny, nz = -nx, -ny, -nz
+    d = -(nx * p0[0] + ny * p0[1] + nz * p0[2])
+    return nx, ny, nz, d
+
+
+def plane_distance(plane, point):
+    nx, ny, nz, d = plane
+    return abs(nx * point[0] + ny * point[1] + nz * point[2] + d)
 
 
 def bbox_corners(points: Sequence[Point2D]) -> List[Point2D]:

@@ -1,0 +1,14 @@
+<launch>
+  <arg name="config" default="$(find designed_lane)/config/lidar_front_filter.yaml"/>
+  <arg name="input_topic" default="/velodyne_points"/>
+  <arg name="output_topic" default="/debug/lidar/front_filtered"/>
+
+  <node pkg="designed_lane"
+        type="lidar_front_filter_node.py"
+        name="lidar_front_filter_node"
+        output="screen">
+    <rosparam command="load" file="$(arg config)"/>
+    <param name="topics/input" value="$(arg input_topic)"/>
+    <param name="topics/front_filtered" value="$(arg output_topic)"/>
+  </node>
+</launch>

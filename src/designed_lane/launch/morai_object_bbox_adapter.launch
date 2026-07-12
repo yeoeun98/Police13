@@ -1,0 +1,10 @@
+<launch>
+  <arg name="config" default="$(find designed_lane)/config/morai_object_bbox_adapter.yaml"/>
+
+  <node pkg="designed_lane"
+        type="morai_object_bbox_adapter_node.py"
+        name="morai_object_bbox_adapter_node"
+        output="screen">
+    <rosparam command="load" file="$(arg config)"/>
+  </node>
+</launch>
