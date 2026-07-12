@@ -41,6 +41,7 @@ violation:
   confirm_count: 3
   cooldown_time: 3.0
   target_object_names: ["2015_Kia_K5"]
+  judge_in_vehicle_frame: true
 
 debug:
   enable_republish: true

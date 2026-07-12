@@ -627,7 +627,7 @@ class BusLaneViolationNode:
                 image.shape[0],
             )
             apply_object_visibility_filter(projected_objects, self.projection_config)
-            mark_bus_lane_violations(projected_objects, self.hdmap_loader.bus_lanes, self.violation_config)
+            mark_bus_lane_violations(projected_objects, self.hdmap_loader.bus_lanes, self.violation_config, map_to_vehicle)
             violation_count = sum(1 for obj in projected_objects if obj.get("bus_lane_violation", False))
             visible_objects = draw_projected_objects(image, projected_objects, self.projection_config)
             if violation_count:
@@ -1295,21 +1295,47 @@ def draw_violation_banner(image: np.ndarray, violation_count: int):
     )
 
 
-def mark_bus_lane_violations(objects: Sequence[Dict], bus_lanes: Sequence[BusLaneGeometry], violation_config: Dict):
+def mark_bus_lane_violations(
+    objects: Sequence[Dict],
+    bus_lanes: Sequence[BusLaneGeometry],
+    violation_config: Dict,
+    map_to_vehicle: Optional[np.ndarray] = None,
+):
     target_names = {str(name) for name in violation_config.get("target_object_names", ["2015_Kia_K5"])}
+    use_vehicle_frame = bool(violation_config.get("judge_in_vehicle_frame", True)) and map_to_vehicle is not None
     for obj in objects:
         obj["bus_lane_violation"] = False
         obj["bus_lane_violation_lane_id"] = ""
+        obj["bus_lane_violation_frame"] = "vehicle" if use_vehicle_frame else "map"
         if not bool(obj.get("visible_for_judgement", True)):
             continue
         if obj.get("name", "") not in target_names:
             continue
         x, y, _z = obj["point"]
+        if use_vehicle_frame:
+            object_xy = transform_map_xy_to_vehicle_xy((x, y), map_to_vehicle)
+        else:
+            object_xy = (x, y)
+        obj["judgement_point_xy"] = object_xy
         for lane in bus_lanes:
-            if point_in_polygon((x, y), lane.polygon):
+            if use_vehicle_frame:
+                lane_polygon = transform_map_polygon_to_vehicle(lane.polygon, map_to_vehicle)
+            else:
+                lane_polygon = lane.polygon
+            if point_in_polygon(object_xy, lane_polygon):
                 obj["bus_lane_violation"] = True
                 obj["bus_lane_violation_lane_id"] = lane.lane_id
                 break
+
+
+def transform_map_xy_to_vehicle_xy(point: Point2D, map_to_vehicle: np.ndarray) -> Point2D:
+    p_map = np.array([float(point[0]), float(point[1]), 0.0, 1.0], dtype=float)
+    p_vehicle = map_to_vehicle @ p_map
+    return float(p_vehicle[0]), float(p_vehicle[1])
+
+
+def transform_map_polygon_to_vehicle(polygon: Sequence[Point2D], map_to_vehicle: np.ndarray) -> List[Point2D]:
+    return [transform_map_xy_to_vehicle_xy(point, map_to_vehicle) for point in polygon]
 
 
 def read_object_name(obj, fallback: str = "") -> str:
