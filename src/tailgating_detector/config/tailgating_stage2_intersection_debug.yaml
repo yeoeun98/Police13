@@ -2,6 +2,13 @@ topics:
   tf: /tf
   image: /image_jpeg/compressed
   object: /Object_topic
+  lidar: /velodyne_points
+  bbox: /perception/object_bboxes
+
+sync:
+  enabled: true
+  slop_sec: 0.10
+  queue_size: 20
 
 frames:
   map: map
@@ -55,6 +62,36 @@ projection:
   intersection_outline_thickness: 5
   traffic_light_z_offset_m: 0.0
 
+bbox_object:
+  enabled: true
+  min_lidar_points_in_bbox: 5
+  bbox_padding_px: 0
+  max_lidar_points: 50000
+
+lidar_preprocess:
+  enabled: true
+  forward_axis: x
+  min_forward_m: 0.0
+  skip_nans: true
+  ground_filter:
+    enabled: true
+    method: height
+    height_min_z_m: -15.0
+    use_mount_correction: true
+    mount_roll_deg: 0.0
+    mount_pitch_deg: 16.0
+    mount_yaw_deg: 0.0
+
+lidar_extrinsic:
+  use_tf_lidar_transform: false
+  frame: velodyne
+  position_xyz: [1.5, 0.0, 9.4]
+  rotation_zyx_deg: [0.0, 16.0, 0.0]
+
+lidar_projection:
+  min_depth_m: 0.2
+  max_depth_m: 120.0
+
 traffic_light:
   traffic_light_file: C1_TRAFFICLIGHT.shp
   max_forward_distance_m: 120.0
@@ -65,7 +102,7 @@ roi:
   width_px: 80
   height_px: 14
   offset_x_px: 15.0
-  offset_y_px: 10.0
+  offset_y_px: 30.0
 
 traffic_light_classifier:
   enable_classifier: true
@@ -76,9 +113,10 @@ debug:
   status_print_hz: 0.5
   html_path: /home/yeoh/Police13/tailgating_stage2_intersection_debug.html
   intersection_projection_topic: /debug/tailgating/intersection_projection/compressed
+  bbox_lidar_points_topic: /debug/tailgating/image_bbox_lidar_points/compressed
   traffic_light_thumb_width_px: 180
   traffic_light_badge_width_px: 150
   red_monitor_max_sec: 8.0
-  clear_hold_sec: 1.0
+  clear_hold_sec: 5.0
   save_after_first_tf_only: true
   save_html_once: true

@@ -1,0 +1,55 @@
+# Catkin build outputs
+/build/
+/devel/
+/install/
+/log/
+/.catkin_workspace
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Runtime/debug outputs
+*.bag
+*.html
+*.png
+*.txt
+/bag_info.yaml
+
+# Local archives and extracted tools
+*.zip
+*.tar
+/MoraiLauncher_Lin/
+/msgs/
+/offline_bus_lane_projection_debug/
+/one_frame_export/
+/lidar_csv/
+/morai_velodyne_check/
+/bag/
+/img/
+
+# Only these ROS sources are used by the supported launch commands.
+/src/*
+!/src/CMakeLists.txt
+!/src/designed_lane/
+!/src/designed_lane/**
+!/src/tailgating_detector/
+!/src/tailgating_detector/**
+!/src/custom_msgs/
+!/src/custom_msgs/**
+!/src/TrafficLight/
+
+# Keep only the traffic-light inference files required at runtime.
+/src/TrafficLight/*
+!/src/TrafficLight/trafficlight/
+/src/TrafficLight/trafficlight/*
+!/src/TrafficLight/trafficlight/module.py
+!/src/TrafficLight/trafficlight/datasets.py
+!/src/TrafficLight/trafficlight/epoch=5-step=113.ckpt
+
+# Node-generated debug datasets
+/src/tailgating_detector/cropROI/projected_lights/
+
+# Re-apply generated-file exclusions after the source allowlist above.
+**/__pycache__/
+**/*.py[cod]

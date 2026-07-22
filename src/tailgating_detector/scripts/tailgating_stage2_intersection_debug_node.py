@@ -1,20 +1,37 @@
 #!/usr/bin/env python3
 import math
 import os
+import sys
 import traceback
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
+import message_filters
 import numpy as np
 import rospy
-from sensor_msgs.msg import CompressedImage
+import sensor_msgs.point_cloud2 as pc2
+from sensor_msgs.msg import CompressedImage, PointCloud2
 from tf2_msgs.msg import TFMessage
 
 try:
     from morai_msgs.msg import ObjectStatusList
 except ImportError:
     ObjectStatusList = None
+
+try:
+    from custom_msgs.msg import BoundingBoxArray
+except ImportError:
+    BoundingBoxArray = None
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR in sys.path:
+    sys.path.remove(SCRIPT_DIR)
+sys.path.insert(0, SCRIPT_DIR)
+
+DESIGNED_LANE_SCRIPT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "designed_lane", "scripts"))
+if DESIGNED_LANE_SCRIPT_DIR not in sys.path:
+    sys.path.append(DESIGNED_LANE_SCRIPT_DIR)
 
 from tailgating_stage1_debug_node import (
     HDMapTrafficLightIndex,
@@ -33,6 +50,14 @@ from tailgating_stage1_debug_node import (
     strip_slash,
     svg_points,
     transform_to_matrix,
+)
+
+from bus_lane_violation_node import (  # noqa: E402
+    collect_lidar_points_inside_bboxes,
+    draw_bbox_lidar_points_debug_image,
+    eul2rotm_zyx_deg,
+    project_vehicle_point_to_pixel,
+    read_bbox_objects,
 )
 
 
@@ -351,6 +376,12 @@ class TailgatingStage2IntersectionDebugNode:
         self.ego_yaw = 0.0
         self.html_saved_once = False
         self.latest_object_msg = None
+        self.latest_lidar_msg = None
+        self.latest_bbox_msg = None
+        self.lidar_input_count = 0
+        self.lidar_output_count = 0
+        self.bbox_count = 0
+        self.bbox_lidar_object_count = 0
         self.last_light_label = ""
         self.monitor_active = False
         self.monitor_start_time = None
@@ -369,6 +400,7 @@ class TailgatingStage2IntersectionDebugNode:
         rospy.Subscriber(self.topics.get("tf", "/tf"), TFMessage, self.tf_callback, queue_size=20)
         self.setup_image_io()
         self.setup_object_io()
+        self.setup_bbox_lidar_io()
         hz = float(self.debug_config.get("status_print_hz", 1.0))
         if hz > 0.0:
             rospy.Timer(rospy.Duration(1.0 / hz), self.status_timer)
@@ -382,10 +414,33 @@ class TailgatingStage2IntersectionDebugNode:
         self.roi_config = rospy.get_param("~roi", {})
         self.classifier_config = rospy.get_param("~traffic_light_classifier", {})
         self.debug_config = rospy.get_param("~debug", {})
+        self.bbox_object_config = rospy.get_param("~bbox_object", {})
+        self.lidar_preprocess_config = rospy.get_param("~lidar_preprocess", {})
+        self.lidar_extrinsic_config = rospy.get_param("~lidar_extrinsic", {})
+        self.lidar_projection_config = rospy.get_param("~lidar_projection", {})
+        self.sync_config = rospy.get_param("~sync", {})
         self.hd_map_path = self.hd_map_config.get("path", "/home/yeoh/Police13/HD-Map/K-city-20260512T090209Z-3-001/K-city")
         self.map_frame = self.frames.get("map", "map")
         self.base_frame = self.frames.get("base", "base_link")
         self.camera_frame = self.projection_config.get("camera_frame", self.frames.get("camera", "Camera-4"))
+        self.sync_enabled = bool(self.sync_config.get("enabled", True))
+        self.sync_slop_sec = float(self.sync_config.get("slop_sec", 0.10))
+        self.sync_queue_size = int(self.sync_config.get("queue_size", 20))
+        self.load_lidar_preprocess_params()
+
+    def load_lidar_preprocess_params(self):
+        cfg = self.lidar_preprocess_config
+        self.lidar_preprocess_enabled = bool(cfg.get("enabled", True))
+        self.lidar_forward_axis = str(cfg.get("forward_axis", "x")).lower()
+        self.lidar_min_forward_m = float(cfg.get("min_forward_m", 0.0))
+        self.lidar_skip_nans = bool(cfg.get("skip_nans", True))
+        ground_cfg = cfg.get("ground_filter", {})
+        self.lidar_ground_enabled = bool(ground_cfg.get("enabled", True))
+        self.lidar_height_min_z_m = float(ground_cfg.get("height_min_z_m", -15.0))
+        self.lidar_use_mount_correction = bool(ground_cfg.get("use_mount_correction", True))
+        self.lidar_mount_roll_rad = math.radians(float(ground_cfg.get("mount_roll_deg", 0.0)))
+        self.lidar_mount_pitch_rad = math.radians(float(ground_cfg.get("mount_pitch_deg", 16.0)))
+        self.lidar_mount_yaw_rad = math.radians(float(ground_cfg.get("mount_yaw_deg", 0.0)))
 
     def traffic_light_map_config(self) -> Dict:
         config = dict(self.hd_map_config)
@@ -407,7 +462,13 @@ class TailgatingStage2IntersectionDebugNode:
             CompressedImage,
             queue_size=1,
         )
-        rospy.Subscriber(self.topics.get("image", "/image_jpeg/compressed"), CompressedImage, self.image_callback, queue_size=1)
+        self.bbox_lidar_points_pub = rospy.Publisher(
+            self.debug_config.get("bbox_lidar_points_topic", "/debug/tailgating/image_bbox_lidar_points/compressed"),
+            CompressedImage,
+            queue_size=1,
+        )
+        if not self.sync_enabled:
+            rospy.Subscriber(self.topics.get("image", "/image_jpeg/compressed"), CompressedImage, self.image_callback, queue_size=1)
 
     def setup_object_io(self):
         if ObjectStatusList is None:
@@ -415,8 +476,113 @@ class TailgatingStage2IntersectionDebugNode:
             return
         rospy.Subscriber(self.topics.get("object", "/Object_topic"), ObjectStatusList, self.object_callback, queue_size=1)
 
+    def setup_bbox_lidar_io(self):
+        if self.sync_enabled and BoundingBoxArray is not None:
+            self.setup_synchronized_sensor_io()
+        elif BoundingBoxArray is None:
+            rospy.logwarn("custom_msgs/BoundingBoxArray unavailable; tailgating bbox+lidar object mode disabled")
+        else:
+            rospy.Subscriber(self.topics.get("bbox", "/perception/object_bboxes"), BoundingBoxArray, self.bbox_callback, queue_size=1)
+        if not self.sync_enabled:
+            rospy.Subscriber(self.topics.get("lidar", "/velodyne_points"), PointCloud2, self.lidar_callback, queue_size=1)
+
+    def setup_synchronized_sensor_io(self):
+        image_topic = self.topics.get("image", "/image_jpeg/compressed")
+        lidar_topic = self.topics.get("lidar", "/velodyne_points")
+        bbox_topic = self.topics.get("bbox", "/perception/object_bboxes")
+        self.sync_image_sub = message_filters.Subscriber(image_topic, CompressedImage)
+        self.sync_lidar_sub = message_filters.Subscriber(lidar_topic, PointCloud2)
+        self.sync_bbox_sub = message_filters.Subscriber(bbox_topic, BoundingBoxArray)
+        self.sync = message_filters.ApproximateTimeSynchronizer(
+            [self.sync_image_sub, self.sync_lidar_sub, self.sync_bbox_sub],
+            queue_size=self.sync_queue_size,
+            slop=self.sync_slop_sec,
+            allow_headerless=False,
+        )
+        self.sync.registerCallback(self.synced_sensor_callback)
+        rospy.loginfo(
+            "Tailgating synchronized input enabled: image=%s lidar=%s bbox=%s slop=%.3fs queue=%d",
+            image_topic,
+            lidar_topic,
+            bbox_topic,
+            self.sync_slop_sec,
+            self.sync_queue_size,
+        )
+
     def object_callback(self, msg):
         self.latest_object_msg = msg
+
+    def bbox_callback(self, msg):
+        self.latest_bbox_msg = msg
+        self.bbox_count = len(read_bbox_objects(msg))
+
+    def lidar_callback(self, msg: PointCloud2):
+        self.latest_lidar_msg = self.preprocess_lidar_msg(msg) if self.lidar_preprocess_enabled else msg
+
+    def synced_sensor_callback(self, image_msg: CompressedImage, lidar_msg: PointCloud2, bbox_msg):
+        self.latest_bbox_msg = bbox_msg
+        self.bbox_count = len(read_bbox_objects(bbox_msg))
+        self.latest_lidar_msg = self.preprocess_lidar_msg(lidar_msg) if self.lidar_preprocess_enabled else lidar_msg
+        dt_lidar = abs((image_msg.header.stamp - lidar_msg.header.stamp).to_sec())
+        dt_bbox = abs((image_msg.header.stamp - bbox_msg.header.stamp).to_sec())
+        rospy.loginfo_throttle(
+            2.0,
+            "tailgating_synced_sensor_set: dt_image_lidar=%.3fs dt_image_bbox=%.3fs slop=%.3fs bbox_count=%d",
+            dt_lidar,
+            dt_bbox,
+            self.sync_slop_sec,
+            self.bbox_count,
+        )
+        self.image_callback(image_msg)
+
+    def preprocess_lidar_msg(self, msg: PointCloud2) -> PointCloud2:
+        self.lidar_input_count += 1
+        field_names = [field.name for field in msg.fields]
+        if self.lidar_forward_axis not in field_names:
+            rospy.logwarn_throttle(2.0, "Tailgating lidar preprocess skipped: missing forward_axis=%s", self.lidar_forward_axis)
+            return msg
+
+        axis_index = field_names.index(self.lidar_forward_axis)
+        points_out = []
+        for point in pc2.read_points(msg, field_names=field_names, skip_nans=self.lidar_skip_nans):
+            if float(point[axis_index]) >= self.lidar_min_forward_m:
+                points_out.append(point)
+
+        if self.lidar_ground_enabled and all(name in field_names for name in ("x", "y", "z")):
+            x_index = field_names.index("x")
+            y_index = field_names.index("y")
+            z_index = field_names.index("z")
+            points_out = [
+                point for point in points_out
+                if self.rotate_lidar_to_level_frame(
+                    float(point[x_index]),
+                    float(point[y_index]),
+                    float(point[z_index]),
+                )[2] > self.lidar_height_min_z_m
+            ]
+
+        out = pc2.create_cloud(msg.header, msg.fields, points_out)
+        out.is_dense = msg.is_dense and self.lidar_skip_nans
+        self.lidar_output_count += 1
+        return out
+
+    def rotate_lidar_to_level_frame(self, x: float, y: float, z: float):
+        if not self.lidar_use_mount_correction:
+            return x, y, z
+        cr = math.cos(self.lidar_mount_roll_rad)
+        sr = math.sin(self.lidar_mount_roll_rad)
+        cp = math.cos(self.lidar_mount_pitch_rad)
+        sp = math.sin(self.lidar_mount_pitch_rad)
+        cy = math.cos(self.lidar_mount_yaw_rad)
+        sy = math.sin(self.lidar_mount_yaw_rad)
+
+        x1 = x
+        y1 = cr * y - sr * z
+        z1 = sr * y + cr * z
+        x2 = cp * x1 + sp * z1
+        y2 = y1
+        z2 = -sp * x1 + cp * z1
+        return cy * x2 - sy * y2, sy * x2 + cy * y2, z2
 
     def image_callback(self, msg: CompressedImage):
         image = decode_compressed_image(msg)
@@ -435,9 +601,12 @@ class TailgatingStage2IntersectionDebugNode:
         raw_image = image.copy()
         traffic_light_projection = self.run_traffic_light_detection(raw_image, map_to_vehicle)
         light_label = traffic_light_label(traffic_light_projection)
-        inside_objects = self.objects_in_current_intersection()
+        height, width = image.shape[:2]
+        self.publish_bbox_lidar_points_debug(msg, raw_image, map_to_vehicle, width, height)
+        inside_objects = self.objects_in_projected_intersection(map_to_vehicle, width, height)
         self.update_tailgating_monitor(light_label, len(inside_objects))
         overlay = self.draw_intersection_projection(image, map_to_vehicle)
+        self.draw_projected_inside_objects(overlay, inside_objects)
         self.draw_traffic_light_detection(overlay, traffic_light_projection)
         self.draw_tailgating_monitor_status(overlay, inside_objects)
         out = encode_compressed_image(msg, overlay)
@@ -461,9 +630,14 @@ class TailgatingStage2IntersectionDebugNode:
             elapsed = (now - self.monitor_start_time).to_sec() if self.monitor_start_time is not None else 0.0
             max_sec = float(self.debug_config.get("red_monitor_max_sec", 8.0))
             clear_hold_sec = float(self.debug_config.get("clear_hold_sec", 1.0))
-            if inside_count > 0:
+            if light_label not in red_labels:
+                self.monitor_active = False
+                self.monitor_reason = "red_ended"
+                rospy.loginfo("TAILGATING MONITOR END: red ended (%s)", light_label or "unknown")
+            elif inside_count > 0:
                 self.violation_active = True
                 self.clear_start_time = None
+                rospy.logwarn_throttle(1.0, "TAILGATING VIOLATION: red light and vehicle inside intersection")
             else:
                 if self.clear_start_time is None:
                     self.clear_start_time = now
@@ -609,6 +783,264 @@ class TailgatingStage2IntersectionDebugNode:
             return []
         objects = read_morai_objects(self.latest_object_msg, self.hd_map_config)
         return [obj for obj in objects if point_in_polygon((obj["point"][0], obj["point"][1]), area.polygon)]
+
+    def objects_in_projected_intersection(self, map_to_vehicle: np.ndarray, width: int, height: int) -> List[Dict]:
+        area = self.active_intersection_area()
+        if area is None:
+            return []
+        fx, fy, cx, cy = camera_intrinsics(width, height, self.projection_config)
+        camera_position = self.camera_position_in_vehicle()
+        vehicle_to_camera_rotation = self.vehicle_to_camera_mount_rotation()
+        intersection_z = float(self.projection_config.get("intersection_z_m", 0.0))
+
+        intersection_pixels = []
+        for x, y in area.polygon:
+            p_map = np.array([float(x), float(y), intersection_z, 1.0], dtype=float)
+            debug = project_point_local_to_image(
+                p_map,
+                map_to_vehicle,
+                camera_position,
+                vehicle_to_camera_rotation,
+                fx,
+                fy,
+                cx,
+                cy,
+                width,
+                height,
+            )
+            if debug["pixel"] is not None:
+                intersection_pixels.append((float(debug["pixel"][0]), float(debug["pixel"][1])))
+        if len(intersection_pixels) < 3:
+            return []
+
+        inside = []
+        objects = self.estimate_bbox_lidar_objects(width, height, fx, fy, cx, cy, camera_position, vehicle_to_camera_rotation)
+        if not objects and self.latest_object_msg is not None:
+            objects = read_morai_objects(self.latest_object_msg, self.hd_map_config)
+        for obj in objects:
+            pixel = obj.get("pixel")
+            debug = obj.get("projection_debug")
+            if pixel is None:
+                x, y, z = obj["point"]
+                p_map = np.array([float(x), float(y), float(z), 1.0], dtype=float)
+                debug = project_point_local_to_image(
+                    p_map,
+                    map_to_vehicle,
+                    camera_position,
+                    vehicle_to_camera_rotation,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                    width,
+                    height,
+                )
+                pixel = debug["pixel"]
+            if pixel is None:
+                continue
+            obj_with_projection = dict(obj)
+            obj_with_projection["projection_debug"] = debug
+            obj_with_projection["pixel"] = (float(pixel[0]), float(pixel[1]))
+            obj_with_projection["inside_frame"] = "image_projection"
+            if point_in_polygon(obj_with_projection["pixel"], intersection_pixels):
+                inside.append(obj_with_projection)
+        return inside
+
+    def estimate_bbox_lidar_objects(
+        self,
+        width: int,
+        height: int,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        camera_position: np.ndarray,
+        vehicle_to_camera_rotation: np.ndarray,
+    ) -> List[Dict]:
+        if self.latest_bbox_msg is None or self.latest_lidar_msg is None:
+            self.bbox_lidar_object_count = 0
+            return []
+        boxes = read_bbox_objects(self.latest_bbox_msg)
+        if not boxes:
+            self.bbox_lidar_object_count = 0
+            return []
+
+        lidar_frame = strip_slash(self.latest_lidar_msg.header.frame_id)
+        lidar_to_vehicle, source = self.lidar_to_vehicle_matrix(lidar_frame, self.base_frame)
+        if lidar_to_vehicle is None:
+            rospy.logwarn_throttle(2.0, "Tailgating bbox+lidar skipped: missing lidar extrinsic for %s", lidar_frame)
+            self.bbox_lidar_object_count = 0
+            return []
+
+        min_depth = float(self.lidar_projection_config.get("min_depth_m", 0.2))
+        max_depth = float(self.lidar_projection_config.get("max_depth_m", 120.0))
+        min_points = int(self.bbox_object_config.get("min_lidar_points_in_bbox", 5))
+        bbox_padding = int(self.bbox_object_config.get("bbox_padding_px", 0))
+        max_points = max(1, int(self.bbox_object_config.get("max_lidar_points", 50000)))
+        matches_by_box, projected_count, sampled_count = collect_lidar_points_inside_bboxes(
+            cloud_msg=self.latest_lidar_msg,
+            boxes=boxes,
+            image_width=width,
+            image_height=height,
+            lidar_to_vehicle=lidar_to_vehicle,
+            camera_position=camera_position,
+            vehicle_to_camera_rotation=vehicle_to_camera_rotation,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            bbox_padding=bbox_padding,
+            max_points=max_points,
+        )
+
+        objects = []
+        for box, matches in zip(boxes, matches_by_box):
+            if len(matches) < min_points:
+                continue
+            vehicle_points = np.asarray([match["vehicle"] for match in matches], dtype=float)
+            vehicle_point = np.median(vehicle_points, axis=0)
+            pixel, optical = project_vehicle_point_to_pixel(
+                vehicle_point,
+                camera_position,
+                vehicle_to_camera_rotation,
+                fx,
+                fy,
+                cx,
+                cy,
+                width,
+                height,
+                min_depth,
+                max_depth,
+            )
+            if pixel is None:
+                continue
+            objects.append({
+                "id": str(box.get("id", "")),
+                "name": "bbox_lidar",
+                "group": "bbox_lidar",
+                "point": (float(vehicle_point[0]), float(vehicle_point[1]), float(vehicle_point[2])),
+                "vehicle_point": (float(vehicle_point[0]), float(vehicle_point[1]), float(vehicle_point[2])),
+                "pixel": (float(pixel[0]), float(pixel[1])),
+                "projection_debug": {"vehicle": vehicle_point, "optical": optical, "pixel": pixel},
+                "bbox_2d": box.get("bbox_2d"),
+                "lidar_points_in_bbox": len(matches),
+            })
+        self.bbox_lidar_object_count = len(objects)
+        rospy.loginfo_throttle(
+            1.0,
+            "tailgating_bbox_lidar: boxes=%d sampled=%d projected=%d objects=%d extrinsic=%s",
+            len(boxes),
+            sampled_count,
+            projected_count,
+            len(objects),
+            source,
+        )
+        return objects
+
+    def publish_bbox_lidar_points_debug(
+        self,
+        image_msg: CompressedImage,
+        raw_image: np.ndarray,
+        map_to_vehicle: np.ndarray,
+        width: int,
+        height: int,
+    ):
+        del map_to_vehicle
+        if self.bbox_lidar_points_pub.get_num_connections() <= 0:
+            return
+        if self.latest_bbox_msg is None or self.latest_lidar_msg is None:
+            return
+        boxes = read_bbox_objects(self.latest_bbox_msg)
+        if not boxes:
+            debug_image = raw_image.copy()
+            draw_bbox_lidar_points_debug_image(debug_image, [], [], "tailgating bbox+lidar | boxes=0")
+            out = encode_compressed_image(image_msg, debug_image)
+            if out is not None:
+                self.bbox_lidar_points_pub.publish(out)
+            return
+
+        lidar_frame = strip_slash(self.latest_lidar_msg.header.frame_id)
+        lidar_to_vehicle, source = self.lidar_to_vehicle_matrix(lidar_frame, self.base_frame)
+        if lidar_to_vehicle is None:
+            return
+
+        fx, fy, cx, cy = camera_intrinsics(width, height, self.projection_config)
+        camera_position = self.camera_position_in_vehicle()
+        vehicle_to_camera_rotation = self.vehicle_to_camera_mount_rotation()
+        min_depth = float(self.lidar_projection_config.get("min_depth_m", 0.2))
+        max_depth = float(self.lidar_projection_config.get("max_depth_m", 120.0))
+        bbox_padding = int(self.bbox_object_config.get("bbox_padding_px", 0))
+        max_points = max(1, int(self.bbox_object_config.get("max_lidar_points", 50000)))
+        matches_by_box, projected_count, sampled_count = collect_lidar_points_inside_bboxes(
+            cloud_msg=self.latest_lidar_msg,
+            boxes=boxes,
+            image_width=width,
+            image_height=height,
+            lidar_to_vehicle=lidar_to_vehicle,
+            camera_position=camera_position,
+            vehicle_to_camera_rotation=vehicle_to_camera_rotation,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            bbox_padding=bbox_padding,
+            max_points=max_points,
+        )
+        matched = sum(len(matches) for matches in matches_by_box)
+        debug_image = raw_image.copy()
+        draw_bbox_lidar_points_debug_image(
+            debug_image,
+            boxes,
+            matches_by_box,
+            "tailgating bbox+lidar | boxes={} sampled={} projected={} matched={} extrinsic={}".format(
+                len(boxes),
+                sampled_count,
+                projected_count,
+                matched,
+                source,
+            ),
+        )
+        out = encode_compressed_image(image_msg, debug_image)
+        if out is not None:
+            self.bbox_lidar_points_pub.publish(out)
+
+    def draw_projected_inside_objects(self, image: np.ndarray, inside_objects: Sequence[Dict]):
+        for obj in inside_objects:
+            pixel = obj.get("pixel")
+            if pixel is None:
+                continue
+            u = int(round(float(pixel[0])))
+            v = int(round(float(pixel[1])))
+            if not (0 <= u < image.shape[1] and 0 <= v < image.shape[0]):
+                continue
+            cv2.circle(image, (u, v), 9, (0, 0, 0), -1, cv2.LINE_AA)
+            cv2.circle(image, (u, v), 7, (0, 0, 255), 2, cv2.LINE_AA)
+            cv2.line(image, (u - 12, v), (u + 12, v), (0, 0, 255), 2, cv2.LINE_AA)
+            cv2.line(image, (u, v - 12), (u, v + 12), (0, 0, 255), 2, cv2.LINE_AA)
+
+    def lidar_to_vehicle_matrix(self, lidar_frame: str, base_frame: str):
+        if not bool(self.lidar_extrinsic_config.get("use_tf_lidar_transform", False)):
+            return self.manual_lidar_to_vehicle_matrix(), "manual_lidar_extrinsic"
+        lidar_to_vehicle = self.lookup_transform_matrix(lidar_frame, base_frame)
+        if lidar_to_vehicle is not None:
+            return lidar_to_vehicle, "tf"
+        if lidar_frame == base_frame or not lidar_frame:
+            return np.eye(4, dtype=float), "identity_same_frame"
+        if self.lidar_extrinsic_config:
+            return self.manual_lidar_to_vehicle_matrix(), "manual_lidar_extrinsic_fallback"
+        return None, "missing"
+
+    def manual_lidar_to_vehicle_matrix(self):
+        xyz = self.lidar_extrinsic_config.get("position_xyz", [0.0, 0.0, 0.0])
+        rot_zyx = self.lidar_extrinsic_config.get("rotation_zyx_deg", [0.0, 0.0, 0.0])
+        matrix = np.eye(4, dtype=float)
+        matrix[:3, :3] = eul2rotm_zyx_deg(float(rot_zyx[0]), float(rot_zyx[1]), float(rot_zyx[2]))
+        matrix[:3, 3] = np.asarray(xyz, dtype=float)
+        return matrix
 
     def draw_tailgating_monitor_status(self, image: np.ndarray, inside_objects: Sequence[Dict]):
         height, width = image.shape[:2]
@@ -826,7 +1258,7 @@ class TailgatingStage2IntersectionDebugNode:
         gap = self.selected["forward_gap"] if self.selected else -1.0
         lateral = self.selected["center_vehicle"][1] if self.selected else 0.0
         rospy.loginfo(
-            "tailgating_stage2_status: tf_msgs=%d intersections=%d selected=%s nearest=%s forward_gap=%.1fm lateral=%.1fm ego=%s",
+            "tailgating_stage2_status: tf_msgs=%d intersections=%d selected=%s nearest=%s forward_gap=%.1fm lateral=%.1fm ego=%s lidar_msgs=%d bbox_count=%d bbox_lidar_objects=%d",
             self.tf_count,
             len(self.current_intersections),
             selected_id,
@@ -834,6 +1266,9 @@ class TailgatingStage2IntersectionDebugNode:
             gap,
             lateral,
             self.ego_xy,
+            self.lidar_input_count,
+            self.bbox_count,
+            self.bbox_lidar_object_count,
         )
 
 

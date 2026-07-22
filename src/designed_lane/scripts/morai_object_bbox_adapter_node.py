@@ -147,13 +147,15 @@ class MoraiObjectBBoxAdapterNode:
         for index, obj in enumerate(projected_objects[:255]):
             x1, y1, x2, y2 = obj["bbox"]
             item = VisionDetectObject()
-            item.bVehId = int(obj.get("numeric_id", index + 1)) % 256
-            item.bVehType = object_type_id(obj)
-            item.bVehConfidence = 100
-            item.stBBox.nPosX = int(x1)
-            item.stBBox.nPosY = int(y1)
-            item.stBBox.nWidth = int(max(0, x2 - x1))
-            item.stBBox.nHeight = int(max(0, y2 - y1))
+            set_first_existing_attr(item, ("bVehId", "vehId"), int(obj.get("numeric_id", index + 1)) % 256)
+            set_first_existing_attr(item, ("bVehType", "vehType"), object_type_id(obj))
+            set_first_existing_attr(item, ("bVehConfidence", "vehConfidence"), 100)
+            bbox = getattr(item, "stBBox", getattr(item, "bbox", None))
+            if bbox is not None:
+                set_first_existing_attr(bbox, ("nPosX", "posX"), int(x1))
+                set_first_existing_attr(bbox, ("nPosY", "posY"), int(y1))
+                set_first_existing_attr(bbox, ("nWidth", "width"), int(max(0, x2 - x1)))
+                set_first_existing_attr(bbox, ("nHeight", "height"), int(max(0, y2 - y1)))
             out.boxes.append(item)
         return out
 
@@ -441,6 +443,14 @@ def to_int(value, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def set_first_existing_attr(obj, names, value) -> bool:
+    for name in names:
+        if hasattr(obj, name):
+            setattr(obj, name, value)
+            return True
+    return False
 
 
 def main():
