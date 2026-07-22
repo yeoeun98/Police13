@@ -3,6 +3,7 @@ topics:
   image: /image_jpeg/compressed
   object: /Object_topic
   bbox: /perception/object_bboxes
+  enforcement_output: /enforcement/designated_lane
   tf: /tf
 
 debug_topics:
@@ -84,6 +85,12 @@ violation:
   judge_in_vehicle_frame: true
   judge_in_image_projection: true
   check_all_bbox_lidar_objects: true
+  message:
+    mission_id: UNKNOWN
+    mission_assignment_id: UNKNOWN
+    vehicle_id: UNKNOWN
+    enforcement_code: 0
+    file_version: 1
 
 debug:
   enable_republish: true

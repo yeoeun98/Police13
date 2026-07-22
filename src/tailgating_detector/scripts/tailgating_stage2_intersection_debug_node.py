@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import datetime
 import math
 import os
 import sys
@@ -20,9 +21,10 @@ except ImportError:
     ObjectStatusList = None
 
 try:
-    from custom_msgs.msg import BoundingBoxArray
+    from custom_msgs.msg import BoundingBoxArray, GridlockViolationEnforcementData
 except ImportError:
     BoundingBoxArray = None
+    GridlockViolationEnforcementData = None
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR in sys.path:
@@ -388,6 +390,7 @@ class TailgatingStage2IntersectionDebugNode:
         self.clear_start_time = None
         self.violation_active = False
         self.monitor_reason = "idle"
+        self.enforcement_msg_count = 0
 
         self.hdmap = HDMapIntersectionIndex(self.hd_map_path, self.hd_map_config)
         self.hdmap.load()
@@ -413,6 +416,7 @@ class TailgatingStage2IntersectionDebugNode:
         self.traffic_light_config = rospy.get_param("~traffic_light", {})
         self.roi_config = rospy.get_param("~roi", {})
         self.classifier_config = rospy.get_param("~traffic_light_classifier", {})
+        self.enforcement_config = rospy.get_param("~enforcement", {})
         self.debug_config = rospy.get_param("~debug", {})
         self.bbox_object_config = rospy.get_param("~bbox_object", {})
         self.lidar_preprocess_config = rospy.get_param("~lidar_preprocess", {})
@@ -467,6 +471,15 @@ class TailgatingStage2IntersectionDebugNode:
             CompressedImage,
             queue_size=1,
         )
+        self.enforcement_pub = None
+        if GridlockViolationEnforcementData is not None:
+            self.enforcement_pub = rospy.Publisher(
+                self.topics.get("enforcement_output", "/enforcement/gridlock"),
+                GridlockViolationEnforcementData,
+                queue_size=10,
+            )
+        else:
+            rospy.logwarn("Gridlock enforcement message is unavailable; enforcement output disabled")
         if not self.sync_enabled:
             rospy.Subscriber(self.topics.get("image", "/image_jpeg/compressed"), CompressedImage, self.image_callback, queue_size=1)
 
@@ -604,7 +617,9 @@ class TailgatingStage2IntersectionDebugNode:
         height, width = image.shape[:2]
         self.publish_bbox_lidar_points_debug(msg, raw_image, map_to_vehicle, width, height)
         inside_objects = self.objects_in_projected_intersection(map_to_vehicle, width, height)
-        self.update_tailgating_monitor(light_label, len(inside_objects))
+        violation_started = self.update_tailgating_monitor(light_label, len(inside_objects))
+        if violation_started:
+            self.publish_gridlock_enforcement_events(inside_objects, image_msg=msg, light_label=light_label)
         overlay = self.draw_intersection_projection(image, map_to_vehicle)
         self.draw_projected_inside_objects(overlay, inside_objects)
         self.draw_traffic_light_detection(overlay, traffic_light_projection)
@@ -615,6 +630,7 @@ class TailgatingStage2IntersectionDebugNode:
 
     def update_tailgating_monitor(self, light_label: str, inside_count: int):
         now = rospy.Time.now()
+        violation_started = False
         previous = self.last_light_label
         red_labels = {"red", "redleft"}
         yellow_labels = {"yellow"}
@@ -632,9 +648,11 @@ class TailgatingStage2IntersectionDebugNode:
             clear_hold_sec = float(self.debug_config.get("clear_hold_sec", 1.0))
             if light_label not in red_labels:
                 self.monitor_active = False
+                self.violation_active = False
                 self.monitor_reason = "red_ended"
                 rospy.loginfo("TAILGATING MONITOR END: red ended (%s)", light_label or "unknown")
             elif inside_count > 0:
+                violation_started = not self.violation_active
                 self.violation_active = True
                 self.clear_start_time = None
                 rospy.logwarn_throttle(1.0, "TAILGATING VIOLATION: red light and vehicle inside intersection")
@@ -644,15 +662,40 @@ class TailgatingStage2IntersectionDebugNode:
                 clear_elapsed = (now - self.clear_start_time).to_sec()
                 if clear_elapsed >= clear_hold_sec:
                     self.monitor_active = False
+                    self.violation_active = False
                     self.monitor_reason = "clear_hold_elapsed"
                     rospy.loginfo("TAILGATING MONITOR END: clear for %.1fs", clear_elapsed)
             if self.monitor_active and elapsed >= max_sec:
                 self.monitor_active = False
+                self.violation_active = False
                 self.monitor_reason = "red_monitor_timeout"
                 rospy.loginfo("TAILGATING MONITOR END: max red monitor %.1fs", max_sec)
 
         if light_label:
             self.last_light_label = light_label
+        return violation_started
+
+    def publish_gridlock_enforcement_events(self, objects, image_msg, light_label: str):
+        if self.enforcement_pub is None:
+            return
+        stamp = image_msg.header.stamp
+        if stamp is None or stamp.is_zero():
+            stamp = rospy.Time.now()
+        for obj in objects:
+            msg = make_gridlock_enforcement_message(
+                obj,
+                stamp,
+                self.enforcement_msg_count,
+                light_label,
+                self.enforcement_config,
+            )
+            self.enforcement_pub.publish(msg)
+            self.enforcement_msg_count = (self.enforcement_msg_count + 1) % 1000000001
+            rospy.logwarn(
+                "Published gridlock enforcement event: object=%s topic=%s",
+                obj.get("id", "unknown"),
+                self.enforcement_pub.resolved_name,
+            )
 
     def run_traffic_light_detection(self, raw_image: np.ndarray, map_to_vehicle: np.ndarray) -> Dict:
         projection = self.build_traffic_light_projection(raw_image, map_to_vehicle)
@@ -1649,6 +1692,57 @@ def object_points_to_map_frame(objects: Sequence[Dict], hd_map_config: Dict) -> 
             new_obj["point"] = (x - origin_x, y - origin_y, z)
         converted.append(new_obj)
     return converted
+
+
+def fill_enforcement_datetime(target, stamp):
+    value = stamp if stamp is not None and not stamp.is_zero() else rospy.Time.now()
+    utc = datetime.datetime.fromtimestamp(value.to_sec(), tz=datetime.timezone.utc)
+    target.dyear = utc.year
+    target.dmonth = utc.month
+    target.dday = utc.day
+    target.dhour = utc.hour
+    target.dminute = utc.minute
+    target.dsecond = utc.second * 1000 + utc.microsecond // 1000
+    target.doffset = 0
+
+
+def make_gridlock_enforcement_message(obj, stamp, msg_count: int, light_label: str, config: Dict):
+    msg = GridlockViolationEnforcementData()
+    msg.msgCnt = int(msg_count)
+    fill_enforcement_datetime(msg.timeStamp, stamp)
+    msg.missionInfo.missionId = str(config.get("mission_id", "UNKNOWN"))[:36]
+    msg.missionInfo.missionAsignmentId = str(config.get("mission_assignment_id", "UNKNOWN"))[:36]
+    msg.missionInfo.vehicleId = str(config.get("vehicle_id", "UNKNOWN"))[:255]
+    msg.missionInfo.serviceType = 2
+    msg.missionInfo.missionType = 12
+
+    msg.enfInfo.lat = 900000001
+    msg.enfInfo.lon = 1800000001
+    msg.enfInfo.elev = -4096
+    msg.enfInfo.hasElev = False
+    msg.enfInfo.enfCode = int(config.get("enforcement_code", 0))
+    msg.enfInfo.fileVersion = int(config.get("file_version", 1))
+    msg.enfInfo.vehType = 6
+    msg.enfInfo.hasVehNumber = False
+    msg.enfInfo.hasLane = False
+    fill_enforcement_datetime(msg.enfInfo.enfTime, stamp)
+    msg.enfInfo.plateFind = 0
+    msg.enfInfo.hasPlatePosition = False
+    msg.enfInfo.hasVehImage = False
+    msg.enfInfo.hasPlateImage = False
+
+    msg.hasVehSpeed = False
+    msg.vehSpeed = 0
+    msg.signalState = {
+        "green": 1,
+        "yellow": 2,
+        "greenleft": 3,
+        "red": 5,
+        "redleft": 5,
+    }.get(str(light_label).lower(), 0)
+    msg.vehMoveType = 0
+    msg.signalType = 0
+    return msg
 
 
 def point_in_polygon(point: Point2D, polygon: Sequence[Point2D]) -> bool:

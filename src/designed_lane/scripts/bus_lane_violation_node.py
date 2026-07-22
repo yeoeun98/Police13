@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import datetime
 import math
 import os
 import random
@@ -24,9 +25,10 @@ except ImportError:
     ObjectStatusList = None
 
 try:
-    from custom_msgs.msg import BoundingBoxArray
+    from custom_msgs.msg import BoundingBoxArray, DesignatedLaneViolationsEnforcementData
 except ImportError:
     BoundingBoxArray = None
+    DesignatedLaneViolationsEnforcementData = None
 
 try:
     from shapely.geometry import LineString
@@ -422,6 +424,10 @@ class BusLaneViolationNode:
         self.lidar_last_ground_method = "disabled"
         self.lidar_last_z_stats = "n/a"
         self.lidar_projection_calib_logged = False
+        self.enforcement_msg_count = 0
+        self.violation_confirmations = {}
+        self.active_violation_object_ids = set()
+        self.violation_last_publish_time = {}
 
         self.hdmap_loader = HDMapBusLaneLoader(self.hd_map_path, self.hd_map_config)
         self.hdmap_loader.load()
@@ -510,11 +516,28 @@ class BusLaneViolationNode:
         )
         self.object_marker_pub = rospy.Publisher(self.debug_topics.get("object_marker", "/debug/bus_lane/input_objects_marker"), MarkerArray, queue_size=1)
         self.hdmap_marker_pub = rospy.Publisher(self.debug_topics.get("hdmap_bus_lane_marker", "/debug/bus_lane/hdmap_bus_lane_marker"), MarkerArray, queue_size=1, latch=True)
+        self.enforcement_pub = None
+        if DesignatedLaneViolationsEnforcementData is not None:
+            self.enforcement_pub = rospy.Publisher(
+                self.topics.get("enforcement_output", "/enforcement/designated_lane"),
+                DesignatedLaneViolationsEnforcementData,
+                queue_size=10,
+            )
+        else:
+            rospy.logwarn("Designated-lane enforcement message is unavailable; enforcement output disabled")
 
     def setup_subscribers(self):
         object_msg_type = self.object_config.get("message_type", "morai_msgs/ObjectStatusList")
-        object_cls = self._resolve_object_message_type(object_msg_type)
-        rospy.loginfo("Stage 1 object topic type: %s", getattr(object_cls, "_type", object_cls.__name__))
+        object_source = str(self.bbox_object_config.get("object_source", "bbox_lidar")).lower()
+        object_cls = None
+        try:
+            object_cls = self._resolve_object_message_type(object_msg_type)
+        except RuntimeError:
+            if object_source != "bbox_lidar":
+                raise
+            rospy.logwarn("MORAI object message is unavailable; continuing with bbox+lidar object source")
+        if object_cls is not None:
+            rospy.loginfo("Stage 1 object topic type: %s", getattr(object_cls, "_type", object_cls.__name__))
         rospy.loginfo(
             "Bus lane lidar preprocess: input=%s enabled=%s forward_rule=%s>=%.2fm ground_enabled=%s ground_method=%s",
             self.topics.get("lidar", "/velodyne_points"),
@@ -525,7 +548,8 @@ class BusLaneViolationNode:
             self.lidar_ground_method,
         )
 
-        rospy.Subscriber(self.topics.get("object", "/Object_topic"), object_cls, self.object_callback, queue_size=1)
+        if object_cls is not None:
+            rospy.Subscriber(self.topics.get("object", "/Object_topic"), object_cls, self.object_callback, queue_size=1)
         if self.sync_enabled and bool(self.bbox_object_config.get("enabled", True)) and BoundingBoxArray is not None:
             self.setup_synchronized_subscribers()
         else:
@@ -950,6 +974,7 @@ class BusLaneViolationNode:
         )
         object_count = 0
         visible_objects = 0
+        projected_objects = []
         object_source = str(self.bbox_object_config.get("object_source", "bbox_lidar")).lower()
         if object_source == "bbox_lidar":
             objects = self.estimate_bbox_objects_from_lidar(image.shape[1], image.shape[0], map_to_vehicle)
@@ -1010,6 +1035,7 @@ class BusLaneViolationNode:
                 rospy.logwarn_throttle(1.0, "BUS LANE VIOLATION: %d target object(s) on bus lane", violation_count)
         else:
             violation_count = 0
+        self.publish_designated_lane_enforcement_events(projected_objects, image_msg.header.stamp)
         cv2.putText(
             image,
             "objects={} visible={} violations={}".format(object_count, visible_objects, violation_count),
@@ -1028,6 +1054,43 @@ class BusLaneViolationNode:
         out.format = "jpeg"
         out.data = encoded.tobytes()
         return out
+
+    def publish_designated_lane_enforcement_events(self, objects, stamp):
+        if self.enforcement_pub is None:
+            return
+        now = stamp if stamp is not None and not stamp.is_zero() else rospy.Time.now()
+        confirm_count = max(1, int(self.violation_config.get("confirm_count", 3)))
+        cooldown = max(0.0, float(self.violation_config.get("cooldown_time", 3.0)))
+        violating_ids = set()
+        for obj in objects:
+            if not bool(obj.get("bus_lane_violation", False)):
+                continue
+            object_id = str(obj.get("id", "unknown"))
+            violating_ids.add(object_id)
+            count = self.violation_confirmations.get(object_id, 0) + 1
+            self.violation_confirmations[object_id] = count
+            if count < confirm_count or object_id in self.active_violation_object_ids:
+                continue
+            last = self.violation_last_publish_time.get(object_id)
+            if last is not None and (now - last).to_sec() < cooldown:
+                continue
+            msg = make_designated_lane_enforcement_message(
+                obj,
+                now,
+                self.enforcement_msg_count,
+                self.violation_config.get("message", {}),
+            )
+            self.enforcement_pub.publish(msg)
+            self.enforcement_msg_count = (self.enforcement_msg_count + 1) % 1000000001
+            self.violation_last_publish_time[object_id] = now
+            self.active_violation_object_ids.add(object_id)
+            rospy.logwarn("Published designated-lane enforcement event: object=%s topic=%s", object_id, self.enforcement_pub.resolved_name)
+
+        cleared_ids = self.active_violation_object_ids - violating_ids
+        self.active_violation_object_ids.difference_update(cleared_ids)
+        for object_id in list(self.violation_confirmations):
+            if object_id not in violating_ids:
+                self.violation_confirmations.pop(object_id, None)
 
     def make_projection_error_image(self, image_msg, text: str):
         image = decode_compressed_image(image_msg)
@@ -2691,6 +2754,52 @@ def lane_distance_in_vehicle(lane: BusLaneGeometry, map_to_vehicle: np.ndarray, 
     center_map = np.array([sum(xs) / len(xs), sum(ys) / len(ys), z_map, 1.0], dtype=float)
     center_vehicle = (map_to_vehicle @ center_map)[:3]
     return float(np.linalg.norm(center_vehicle[:2]))
+
+
+def fill_standard_datetime(target, stamp):
+    value = stamp if stamp is not None and not stamp.is_zero() else rospy.Time.now()
+    utc = datetime.datetime.fromtimestamp(value.to_sec(), tz=datetime.timezone.utc)
+    target.dyear = utc.year
+    target.dmonth = utc.month
+    target.dday = utc.day
+    target.dhour = utc.hour
+    target.dminute = utc.minute
+    target.dsecond = utc.second * 1000 + utc.microsecond // 1000
+    target.doffset = 0
+
+
+def make_designated_lane_enforcement_message(obj, stamp, msg_count: int, config: Dict):
+    msg = DesignatedLaneViolationsEnforcementData()
+    msg.msgCnt = int(msg_count)
+    fill_standard_datetime(msg.timeStamp, stamp)
+    msg.missionInfo.missionId = str(config.get("mission_id", "UNKNOWN"))[:36]
+    msg.missionInfo.missionAsignmentId = str(config.get("mission_assignment_id", "UNKNOWN"))[:36]
+    msg.missionInfo.vehicleId = str(config.get("vehicle_id", "UNKNOWN"))[:255]
+    msg.missionInfo.serviceType = 2
+    msg.missionInfo.missionType = 9
+
+    msg.enfInfo.lat = 900000001
+    msg.enfInfo.lon = 1800000001
+    msg.enfInfo.elev = -4096
+    msg.enfInfo.hasElev = False
+    msg.enfInfo.enfCode = int(config.get("enforcement_code", 0))
+    msg.enfInfo.fileVersion = int(config.get("file_version", 1))
+    msg.enfInfo.vehType = 6
+    msg.enfInfo.hasVehNumber = False
+    msg.enfInfo.hasLane = False
+    fill_standard_datetime(msg.enfInfo.enfTime, stamp)
+    msg.enfInfo.plateFind = 0
+    msg.enfInfo.hasPlatePosition = False
+    msg.enfInfo.hasVehImage = False
+    msg.enfInfo.hasPlateImage = False
+
+    velocity = float(obj.get("velocity", 0.0))
+    msg.hasVehSpeed = obj.get("group") != "bbox_lidar" and velocity >= 0.0
+    msg.vehSpeed = int(max(0, min(300, round(velocity)))) if msg.hasVehSpeed else 0
+    msg.signalState = 0
+    msg.vehMoveType = 0
+    msg.signalType = 0
+    return msg
 
 
 def draw_projected_segments(image: np.ndarray, pixels: Sequence[Optional[Tuple[int, int]]], color, thickness: int):

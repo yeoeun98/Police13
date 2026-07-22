@@ -17,6 +17,11 @@ add_message_files(
   VisionDetectObject.msg
   BSRTrackBuffer.msg
   BSRTrackElement.msg
+  StandardDDateTime.msg
+  MissionInfoRes.msg
+  EnforcementInfo.msg
+  DesignatedLaneViolationsEnforcementData.msg
+  GridlockViolationEnforcementData.msg
 )
 
 generate_messages(
