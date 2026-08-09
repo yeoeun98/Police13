@@ -1,0 +1,16 @@
+<launch>
+  <arg name="gps_topic" default="/control/gps/data"/>
+  <arg name="heading_source" default="course_over_ground"/>
+  <node pkg="designed_lane" type="testbed_gps_tf_adapter_node.py"
+        name="testbed_gps_tf_adapter" output="screen">
+    <param name="gps_topic" value="$(arg gps_topic)"/>
+    <param name="map_frame" value="map"/>
+    <param name="base_frame" value="base_link"/>
+    <rosparam param="local_origin_in_global">[297500.0, 4136300.0, 0.0]</rosparam>
+    <param name="use_heading" value="true"/>
+    <param name="heading_source" value="$(arg heading_source)"/>
+    <param name="course_min_distance_m" value="0.5"/>
+    <rosparam param="map_utm_bounds">[297400.0, 4136300.0, 300100.0, 4140000.0]</rosparam>
+    <param name="reject_outside_map" value="true"/>
+  </node>
+</launch>

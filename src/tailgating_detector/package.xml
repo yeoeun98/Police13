@@ -8,11 +8,19 @@
 
   <buildtool_depend>catkin</buildtool_depend>
 
+  <build_depend>custom_msgs</build_depend>
+  <build_depend>morai_msgs</build_depend>
+  <build_export_depend>custom_msgs</build_export_depend>
+  <build_export_depend>morai_msgs</build_export_depend>
+
   <exec_depend>rospy</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>message_filters</exec_depend>
+  <exec_depend>morai_msgs</exec_depend>
   <exec_depend>nav_msgs</exec_depend>
   <exec_depend>cv_bridge</exec_depend>
   <exec_depend>custom_msgs</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
 </package>

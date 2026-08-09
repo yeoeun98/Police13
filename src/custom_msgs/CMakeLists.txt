@@ -15,11 +15,11 @@ add_message_files(
   BoundingBoxArray.msg
   VisionDetectObjectArray.msg
   VisionDetectObject.msg
-  BSRTrackBuffer.msg
-  BSRTrackElement.msg
   StandardDDateTime.msg
   MissionInfoRes.msg
   EnforcementInfo.msg
+  EventInfo.msg
+  PreventivePatrol112Data.msg
   DesignatedLaneViolationsEnforcementData.msg
   GridlockViolationEnforcementData.msg
 )

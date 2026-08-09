@@ -1,0 +1,60 @@
+topics:
+  tf: /tf
+  image: /camera/image_raw/compressed
+  lidar: /ouster/points
+  bbox: /perception/object_bboxes
+
+frames:
+  map: map
+  base: base_link
+  camera: camera_color_optical_frame
+
+hd_map:
+  path: /home/yeoh/Police13/HD-Map/testbed
+  map_crs: EPSG:32652
+  intersection_source: testbed_intersection_belt
+  intersection_file: IntersectionBeltTerminalLine.shp
+  intersection_id_field: ib_id
+  testbed_polygon_method: icp_inner_hull
+  intersection_center_file: IntersectionBelt.shp
+  intersection_connection_file: IntersectionConnectionPoint.shp
+  icp_terminal_radius_margin_m: 5.0
+  icp_same_direction_tolerance_deg: 5.0
+  # 면적 분포상 15㎡ 이하 퇴화 조각과 정상 교차로(최소 약 140㎡) 사이의 안전한 기준.
+  min_intersection_area_m2: 50.0
+  max_intersection_elongation: 4.0
+  enable_lane_crossing_fallback: true
+  lane_crossing_link_file: LaneBeltElementLink.shp
+  lane_crossing_grid_m: 25.0
+  lane_crossing_min_angle_deg: 25.0
+  lane_crossing_cluster_m: 18.0
+  lane_crossing_min_count: 6
+  lane_crossing_icp_radius_m: 42.0
+  # 정적 교차로 판정에는 사용하지 않으며 HTML/RViz 지도 배경으로 사용한다.
+  surface_line_file: LaneBeltElementLink.shp
+  surface_line_id_field: lbe_id
+  convert_utm_to_local: true
+  local_origin_in_global: [297500.0, 4136300.0, 0.0]
+  intersection_hull_buffer_m: 0.0
+  min_forward_overlap_m: -10.0
+  max_forward_distance_m: 160.0
+  max_abs_lateral_m: 80.0
+  html_context_margin_m: 120.0
+
+traffic_light:
+  traffic_light_file: TrafficSignalHead.shp
+  traffic_light_id_field: tsh_id
+  surface_line_file: StopLine.shp
+  surface_line_id_field: stop_id
+  max_forward_distance_m: 120.0
+  min_forward_distance_m: 0.5
+  max_abs_lateral_m: 45.0
+
+debug:
+  html_path: /home/yeoh/Police13/tailgating_stage2_testbed_debug.html
+
+projection:
+  camera_frame: camera_color_optical_frame
+
+lidar_extrinsic:
+  frame: os_sensor

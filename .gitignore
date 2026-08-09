@@ -8,6 +8,7 @@
 # Python generated files
 __pycache__/
 *.py[cod]
+.DS_Store
 
 # Runtime/debug outputs
 *.bag
@@ -37,6 +38,12 @@ __pycache__/
 !/src/tailgating_detector/**
 !/src/custom_msgs/
 !/src/custom_msgs/**
+!/src/vision_bbox_overlay/
+!/src/vision_bbox_overlay/**
+!/src/lying_pedestrian_work/
+!/src/lying_pedestrian_work/**
+!/src/morai_msgs/
+!/src/morai_msgs/**
 !/src/TrafficLight/
 
 # Keep only the traffic-light inference files required at runtime.

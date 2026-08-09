@@ -176,8 +176,9 @@ class HDMapBusLaneLoader:
 
     def load_link_geometries(self, shp_path: str) -> List[MapLinkGeometry]:
         links = []
+        id_field = str(self.config.get("link_id_field", "ID"))
         for attrs, parts in SimpleShapefile(shp_path).read():
-            link_id = attrs.get("ID", "")
+            link_id = str(attrs.get(id_field, attrs.get("ID", "")))
             for part in parts:
                 if len(part) >= 2:
                     links.append(MapLinkGeometry(link_id=link_id, points=self.map_points_to_tf_frame(part), source_attrs=attrs))
@@ -198,13 +199,17 @@ class HDMapBusLaneLoader:
         lane_width_m = float(self.config.get("lane_width_m", 3.5))
 
         lanes = []
+        id_field = str(self.config.get("link_id_field", "ID"))
+        type_field = str(self.config.get("link_type_field", "LinkType"))
+        allow_text_match = bool(self.config.get("allow_attribute_text_match", True))
         for link in self.all_links:
             attrs = link.source_attrs
-            lane_id = attrs.get("ID", "")
-            link_type = attrs.get("LinkType", attrs.get("link_type", ""))
+            lane_id = str(attrs.get(id_field, link.link_id))
+            link_type = str(attrs.get(type_field, attrs.get("LinkType", attrs.get("link_type", ""))))
             # TODO(Stage 1): K-city의 정확한 버스전용/지정차로 속성 정의 확인 후 후보 필드를 조정한다.
             attr_text = " ".join(str(v).lower() for v in attrs.values())
-            if lane_id not in link_ids and link_type not in link_types and not any(name in attr_text for name in type_names):
+            text_match = allow_text_match and any(name in attr_text for name in type_names)
+            if lane_id not in link_ids and link_type not in link_types and not text_match:
                 continue
             polygon = self._centerline_to_polygon(link.points, lane_width_m)
             if len(polygon) >= 3:
@@ -306,7 +311,10 @@ class HDMapBusLaneLoader:
     def _make_debug_html(self) -> str:
         background_lines = self.surface_lines or self.all_links
         bus_points = [point for lane in self.bus_lanes for point in lane.polygon]
-        bus_min_x, bus_min_y, bus_max_x, bus_max_y = bounds_of(bus_points)
+        background_points = [point for line in background_lines for point in line.points]
+        # 테스트베드처럼 아직 지정차로가 등록되지 않은 지도도 디버그 HTML을 생성한다.
+        focus_points = bus_points or background_points or [(0.0, 0.0), (1.0, 1.0)]
+        bus_min_x, bus_min_y, bus_max_x, bus_max_y = bounds_of(focus_points)
         bus_width = max(bus_max_x - bus_min_x, 1.0)
         bus_height = max(bus_max_y - bus_min_y, 1.0)
         context_pad = float(self.config.get("html_context_margin_m", 80.0))
@@ -2265,16 +2273,14 @@ def mark_bus_lane_violations(
     violation_config: Dict,
     map_to_vehicle: Optional[np.ndarray] = None,
 ):
-    target_names = {str(name) for name in violation_config.get("target_object_names", ["2016_Hyundai_Ioniq"])}
     use_vehicle_frame = bool(violation_config.get("judge_in_vehicle_frame", True)) and map_to_vehicle is not None
-    check_all_bbox_lidar = bool(violation_config.get("check_all_bbox_lidar_objects", True))
     for obj in objects:
         obj["bus_lane_violation"] = False
         obj["bus_lane_violation_lane_id"] = ""
         obj["bus_lane_violation_frame"] = "vehicle" if use_vehicle_frame else "map"
         if not bool(obj.get("visible_for_judgement", True)):
             continue
-        if obj.get("name", "") not in target_names and not (check_all_bbox_lidar and obj.get("group") == "bbox_lidar"):
+        if not is_designated_lane_target(obj, violation_config):
             continue
         x, y, _z = obj["point"]
         if use_vehicle_frame:
@@ -2308,8 +2314,6 @@ def mark_bus_lane_violations_by_image_projection(
     width: int,
     height: int,
 ):
-    target_names = {str(name) for name in violation_config.get("target_object_names", ["2016_Hyundai_Ioniq"])}
-    check_all_bbox_lidar = bool(violation_config.get("check_all_bbox_lidar_objects", True))
     fx, fy, cx, cy = camera_intrinsics(width, height, projection_config)
     lane_z = float(projection_config.get("lane_z_m", 0.0))
     min_depth = float(projection_config.get("image_judge_min_depth_m", 0.2))
@@ -2344,7 +2348,7 @@ def mark_bus_lane_violations_by_image_projection(
         obj["judgement_point_pixel"] = None
         if not bool(obj.get("visible_for_judgement", True)):
             continue
-        if obj.get("name", "") not in target_names and not (check_all_bbox_lidar and obj.get("group") == "bbox_lidar"):
+        if not is_designated_lane_target(obj, violation_config):
             continue
 
         object_pixel = obj.get("vehicle_point_pixel")
@@ -2399,6 +2403,21 @@ def read_object_name(obj, fallback: str = "") -> str:
         if value not in (None, ""):
             return str(value)
     return str(fallback)
+
+
+def is_designated_lane_target(obj: Dict, violation_config: Dict) -> bool:
+    """Filter field-vision vehicle classes before designated-lane judgement."""
+    target_names = {str(name) for name in violation_config.get("target_object_names", ["2016_Hyundai_Ioniq"])}
+    target_types = {int(value) for value in violation_config.get("target_vehicle_types", [])}
+    try:
+        object_type = int(obj.get("type", 0))
+    except (TypeError, ValueError):
+        object_type = 0
+    if target_types and object_type in target_types:
+        return True
+    if str(obj.get("name", "")) in target_names:
+        return True
+    return bool(violation_config.get("check_all_bbox_lidar_objects", True)) and obj.get("group") == "bbox_lidar"
 
 
 def read_bbox_objects(msg) -> List[Dict]:

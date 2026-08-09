@@ -1,0 +1,26 @@
+{
+  "artifact": "/home/yeoh/Police13/src/lying_pedestrian_work/bag/lying_positive_vru175.bag",
+  "artifact_bytes": 155572,
+  "artifact_sha256": "692f8ef3c0c0451f59a5c8bfe9e1e0b89461e35b4763ec9d33a791b44838a01d",
+  "topic": "/camera/image_raw/compressed",
+  "message_type": "sensor_msgs/CompressedImage",
+  "messages": 5,
+  "rate_hz": 2.0,
+  "source": {
+    "path": "/opt/PoliceLyingPed/validation/VRU_175.mp4",
+    "url": "https://huggingface.co/datasets/kyh9191/VRU-Accident/resolve/main/VRU_videos.zip?download=true",
+    "original_path": "VRU_videos/MANUAL_DATA/VRU_175.mp4",
+    "bytes": 2143003,
+    "sha256": "ec8a04e0bc7877ae10197d8ea7b62b1f32567dc5112d59fc5f5103578ebef739",
+    "caption": "VRU-Accident road clip with a pedestrian lying near a crosswalk; five selected frames form a positive ROS smoke test.",
+    "license_note": "Research-only validation media; the source dataset card does not declare a license."
+  },
+  "selection": {
+    "start_seconds": 2.0,
+    "frame_stride": 4,
+    "max_frames": 5,
+    "source_fps": 20.0,
+    "start_frame": 40,
+    "jpeg_quality": 90
+  }
+}

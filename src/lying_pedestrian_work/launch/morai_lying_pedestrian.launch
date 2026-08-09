@@ -1,0 +1,44 @@
+<launch>
+  <arg
+    name="model_path"
+    default="$(find lying_pedestrian_ros)/models/yolo11n-pose.pt"/>
+  <arg
+    name="person_verifier_model_path"
+    default="$(find lying_pedestrian_ros)/models/yolo11n.pt"/>
+  <arg name="input_topic" default="/image_jpeg/compressed"/>
+  <arg name="input_transport" default="compressed"/>
+  <arg name="device" default="cpu"/>
+  <arg name="process_every_n" default="3"/>
+  <arg
+    name="preventive_patrol_topic"
+    default="/preventive_patrol/fallen_pedestrian"/>
+  <arg name="mission_id" default=""/>
+  <arg name="mission_assignment_id" default=""/>
+  <arg name="vehicle_id" default=""/>
+
+  <node
+    pkg="lying_pedestrian_ros"
+    type="lying_pedestrian_node.py"
+    name="lying_pedestrian"
+    output="screen"
+    required="true"
+    clear_params="true">
+    <rosparam command="load" file="$(find lying_pedestrian_ros)/config/morai_oblique.yaml"/>
+    <param name="model_path" value="$(arg model_path)"/>
+    <param
+      name="person_verifier_model_path"
+      value="$(arg person_verifier_model_path)"/>
+    <param name="input_topic" value="$(arg input_topic)"/>
+    <param name="input_transport" value="$(arg input_transport)"/>
+    <param name="device" value="$(arg device)"/>
+    <param name="process_every_n" value="$(arg process_every_n)"/>
+    <param
+      name="preventive_patrol_topic"
+      value="$(arg preventive_patrol_topic)"/>
+    <param name="mission_id" value="$(arg mission_id)"/>
+    <param
+      name="mission_assignment_id"
+      value="$(arg mission_assignment_id)"/>
+    <param name="vehicle_id" value="$(arg vehicle_id)"/>
+  </node>
+</launch>

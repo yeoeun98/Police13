@@ -1,0 +1,13 @@
+<launch>
+  <arg name="run_designated_lane" default="true"/>
+  <arg name="run_tailgating" default="true"/>
+  <arg name="heading_source" default="course_over_ground"/>
+
+  <include file="$(find vision_bbox_overlay)/launch/vision_to_bbox_array.launch"/>
+  <include file="$(find designed_lane)/launch/testbed_gps_tf_adapter.launch">
+    <arg name="gps_topic" value="/control/gps/data"/>
+    <arg name="heading_source" value="$(arg heading_source)"/>
+  </include>
+  <include if="$(arg run_designated_lane)" file="$(find designed_lane)/launch/bus_lane_violation_testbed.launch"/>
+  <include if="$(arg run_tailgating)" file="$(find tailgating_detector)/launch/tailgating_stage2_testbed.launch"/>
+</launch>

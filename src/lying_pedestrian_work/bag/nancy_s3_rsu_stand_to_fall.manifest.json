@@ -1,0 +1,39 @@
+{
+  "created_at_utc": "2026-07-27T15:34:57.389419+00:00",
+  "generator": "/home/yeoh/Police13/src/lying_pedestrian_work/scripts/video_to_compressed_bag.py",
+  "project_source_commit": "4895782915756e58845055cf46de6847ff01ca5e",
+  "bag": {
+    "path": "/home/yeoh/Police13/src/lying_pedestrian_work/bag/nancy_s3_rsu_stand_to_fall.bag",
+    "bytes": 12478825,
+    "sha256": "d0b32f523ff11272ffa330386b3eb26d6e16486860e955eccb193a0e5122fdb4",
+    "topic": "/camera/image_raw/compressed",
+    "message_type": "sensor_msgs/CompressedImage",
+    "messages": 61,
+    "rate_hz": 5.0,
+    "duration_seconds": 12.0
+  },
+  "source": {
+    "path": "/home/yeoh/Police13/src/lying_pedestrian_work/validation/fall_previews/nancy_s3_rsu_stand_to_fall_preview.mp4",
+    "bytes": 1622761,
+    "sha256": "a426827530b5a57cebfa38d41ba86de422e38f693b39cfafe39eb68910990eda",
+    "url": "https://zenodo.org/records/18375218",
+    "license": "CC BY 4.0",
+    "caption": "NANCY Scenario 3 elevated roadside-unit view: pedestrian walks, falls, lies, and rises.",
+    "width": 1280,
+    "height": 720,
+    "fps": 30.0,
+    "frame_count": 361
+  },
+  "selection": {
+    "start_seconds": 0.0,
+    "duration_seconds": 0.0,
+    "start_frame": 0,
+    "end_frame_exclusive": 361,
+    "frame_stride": 6,
+    "max_frames": 0,
+    "selected_first_frame": 0,
+    "selected_last_frame": 360,
+    "jpeg_quality": 90,
+    "frame_id": "camera"
+  }
+}

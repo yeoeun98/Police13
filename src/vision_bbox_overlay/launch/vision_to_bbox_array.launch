@@ -1,0 +1,9 @@
+<launch>
+  <arg name="input" default="/vision/front/data"/>
+  <arg name="output" default="/perception/object_bboxes"/>
+  <node pkg="vision_bbox_overlay" type="vision_to_bbox_array_node.py"
+        name="vision_to_bbox_array" output="screen">
+    <param name="input" value="$(arg input)"/>
+    <param name="output" value="$(arg output)"/>
+  </node>
+</launch>

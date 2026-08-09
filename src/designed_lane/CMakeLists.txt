@@ -5,10 +5,12 @@ find_package(catkin REQUIRED COMPONENTS
   custom_msgs
   geometry_msgs
   message_filters
+  morai_msgs
   rospy
   sensor_msgs
   std_msgs
   tf2_msgs
+  tf2_ros
   visualization_msgs
 )
 
@@ -16,11 +18,8 @@ catkin_package()
 
 catkin_install_python(PROGRAMS
   scripts/bus_lane_violation_node.py
-  scripts/lidar_front_filter_node.py
   scripts/morai_object_bbox_adapter_node.py
-  scripts/offline_hdmap_ego_heading_html_debug.py
-  scripts/offline_bus_lane_projection_debug.py
-  scripts/offline_bus_lane_pose_html_debug.py
+  scripts/testbed_gps_tf_adapter_node.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 

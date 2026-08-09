@@ -6,19 +6,20 @@ find_package(catkin REQUIRED COMPONENTS
   std_msgs
   sensor_msgs
   geometry_msgs
+  message_filters
+  morai_msgs
   nav_msgs
   cv_bridge
   custom_msgs
+  tf2_msgs
 )
 
 catkin_package()
 
 catkin_install_python(PROGRAMS
-  scripts/tailgating_detector_node.py
+  # Shared runtime helpers imported by the stage2 node.
   scripts/tailgating_stage1_debug_node.py
   scripts/tailgating_stage2_intersection_debug_node.py
-  scripts/generate_naver_hdmap_overlay.py
-  scripts/verify_baegok_intersection.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 

@@ -1,0 +1,53 @@
+<launch>
+  <arg
+    name="bag_path"
+    default="/home/yeoh/Police13/bag/field_r09degree_c15fps_20260429_cam.bag"/>
+  <arg
+    name="model_path"
+    default="$(find lying_pedestrian_ros)/models/yolo11n-pose.pt"/>
+  <arg
+    name="person_verifier_model_path"
+    default="$(find lying_pedestrian_ros)/models/yolo11n.pt"/>
+  <arg name="input_topic" default="/image_jpeg/compressed"/>
+  <arg name="bag_topic" default="/camera/image_raw/compressed"/>
+  <arg name="device" default="cpu"/>
+  <arg name="process_every_n" default="3"/>
+  <arg
+    name="preventive_patrol_topic"
+    default="/preventive_patrol/fallen_pedestrian"/>
+  <arg name="mission_id" default=""/>
+  <arg name="mission_assignment_id" default=""/>
+  <arg name="vehicle_id" default=""/>
+  <arg name="rate" default="1.0"/>
+  <arg name="start_seconds" default="0.0"/>
+  <arg name="duration_seconds" default="30.0"/>
+
+  <include file="$(find lying_pedestrian_ros)/launch/morai_lying_pedestrian.launch">
+    <arg name="model_path" value="$(arg model_path)"/>
+    <arg
+      name="person_verifier_model_path"
+      value="$(arg person_verifier_model_path)"/>
+    <arg name="input_topic" value="$(arg input_topic)"/>
+    <arg name="input_transport" value="compressed"/>
+    <arg name="device" value="$(arg device)"/>
+    <arg name="process_every_n" value="$(arg process_every_n)"/>
+    <arg
+      name="preventive_patrol_topic"
+      value="$(arg preventive_patrol_topic)"/>
+    <arg name="mission_id" value="$(arg mission_id)"/>
+    <arg
+      name="mission_assignment_id"
+      value="$(arg mission_assignment_id)"/>
+    <arg name="vehicle_id" value="$(arg vehicle_id)"/>
+  </include>
+
+  <node
+    pkg="rosbag"
+    type="play"
+    name="lying_pedestrian_bag_player"
+    output="screen"
+    required="true"
+    args="$(arg bag_path) --topics $(arg bag_topic) --rate $(arg rate) --start $(arg start_seconds) --duration $(arg duration_seconds) --wait-for-subscribers">
+    <remap from="$(arg bag_topic)" to="$(arg input_topic)"/>
+  </node>
+</launch>

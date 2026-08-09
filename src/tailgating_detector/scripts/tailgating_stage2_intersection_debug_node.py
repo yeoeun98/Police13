@@ -101,7 +101,169 @@ class HDMapIntersectionIndex:
         source = str(self.config.get("intersection_source", "surface_line_endpoints")).lower()
         if source == "a3_drivewaysection":
             return self._load_a3_drivewaysection_intersections()
+        if source == "testbed_intersection_belt":
+            return self._load_testbed_intersections()
         return []
+
+    def _load_testbed_intersections(self) -> List[IntersectionArea]:
+        shp_path = self._find_file(self.config.get("intersection_file", "IntersectionBeltTerminalLine.shp"))
+        if not shp_path:
+            rospy.logwarn("Testbed intersection terminal-line SHP not found under %s", self.hd_map_path)
+            return []
+        id_field = str(self.config.get("intersection_id_field", "ib_id"))
+        grouped = {}
+        attrs_by_id = {}
+        for attrs, parts in SimpleShapefile(shp_path).read():
+            area_id = str(attrs.get(id_field, ""))
+            if not area_id or not isinstance(parts, list):
+                continue
+            attrs_by_id[area_id] = attrs
+            for part in parts:
+                grouped.setdefault(area_id, []).extend(self._xy_to_local(x, y) for x, y in part)
+        terminal_areas = []
+        buffer_m = float(self.config.get("intersection_hull_buffer_m", 0.0))
+        for area_id, points in grouped.items():
+            polygon = convex_hull(points)
+            if len(polygon) < 3:
+                continue
+            if abs(buffer_m) > 1e-6:
+                polygon = offset_polygon_from_centroid(polygon, buffer_m)
+            if polygon[0] != polygon[-1]:
+                polygon.append(polygon[0])
+            attrs = dict(attrs_by_id[area_id])
+            attrs["Source"] = "IntersectionBeltTerminalLine"
+            terminal_areas.append(IntersectionArea(area_id=area_id, polygon=polygon, attrs=attrs))
+
+        method = str(self.config.get("testbed_polygon_method", "terminal_line_hull")).lower()
+        if method != "icp_inner_hull":
+            return terminal_areas
+        return self._build_testbed_icp_areas(terminal_areas)
+
+    def _build_testbed_icp_areas(self, fallback_areas: List[IntersectionArea]) -> List[IntersectionArea]:
+        center_path = self._find_file(self.config.get("intersection_center_file", "IntersectionBelt.shp"))
+        icp_path = self._find_file(self.config.get("intersection_connection_file", "IntersectionConnectionPoint.shp"))
+        if not center_path or not icp_path:
+            rospy.logwarn("Testbed ICP files missing; using TerminalLine polygons")
+            return fallback_areas
+        centers = {}
+        for attrs, point in SimpleShapefile(center_path).read():
+            if isinstance(point, np.ndarray):
+                centers[str(attrs.get("ib_id", ""))] = self._xy_to_local(point[0], point[1])
+        fallback = {area.area_id: area for area in fallback_areas}
+        assigned = {area_id: [] for area_id in centers}
+        seen_ids = set()
+        for attrs, point in SimpleShapefile(icp_path).read():
+            icp_id = str(attrs.get("icp_id", ""))
+            if not icp_id or icp_id in seen_ids or not isinstance(point, np.ndarray):
+                continue
+            seen_ids.add(icp_id)
+            local = self._xy_to_local(point[0], point[1])
+            area_id = min(centers, key=lambda key: distance_xy(local, centers[key]))
+            assigned[area_id].append((local, attrs))
+
+        margin = float(self.config.get("icp_terminal_radius_margin_m", 5.0))
+        angle_tolerance = math.radians(float(self.config.get("icp_same_direction_tolerance_deg", 5.0)))
+        areas = []
+        for area_id, center in centers.items():
+            fallback_area = fallback.get(area_id)
+            if fallback_area is None:
+                continue
+            terminal_radius = max(distance_xy(point, center) for point in fallback_area.polygon)
+            candidates = [(point, attrs) for point, attrs in assigned.get(area_id, [])
+                          if distance_xy(point, center) <= terminal_radius + margin]
+            # For nearly identical bearings keep the point closest to the
+            # intersection centre, rejecting the far companion on an approach.
+            chosen = []
+            for point, attrs in sorted(candidates, key=lambda row: distance_xy(row[0], center)):
+                angle = math.atan2(point[1]-center[1], point[0]-center[0])
+                if any(abs(math.atan2(math.sin(angle-existing[2]), math.cos(angle-existing[2]))) <= angle_tolerance
+                       for existing in chosen):
+                    continue
+                chosen.append((point, attrs, angle))
+            polygon = convex_hull([row[0] for row in chosen])
+            if len(polygon) < 3:
+                areas.append(fallback_area)
+                continue
+            if polygon[0] != polygon[-1]:
+                polygon.append(polygon[0])
+            attrs = dict(fallback_area.attrs)
+            attrs.update({"Source": "IntersectionConnectionPoint", "PointCount": len(chosen),
+                          "Fallback": "IntersectionBeltTerminalLine"})
+            areas.append(IntersectionArea(area_id=area_id, polygon=polygon, attrs=attrs))
+        if bool(self.config.get("enable_lane_crossing_fallback", True)):
+            areas.extend(self._build_lane_crossing_fallback_areas(areas, [point for rows in assigned.values() for point, _ in rows]))
+        rospy.loginfo("Built %d testbed ICP inner-hull intersection areas (fallback available)", len(areas))
+        return areas
+
+    def _build_lane_crossing_fallback_areas(self, existing: List[IntersectionArea], icp_points: List[Point2D]):
+        link_path = self._find_file(self.config.get("lane_crossing_link_file", "LaneBeltElementLink.shp"))
+        if not link_path:
+            return []
+        cell_size = float(self.config.get("lane_crossing_grid_m", 25.0))
+        min_angle = math.radians(float(self.config.get("lane_crossing_min_angle_deg", 25.0)))
+        segments = []
+        grid = {}
+        for _attrs, parts in SimpleShapefile(link_path).read():
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                local = [self._xy_to_local(x, y) for x, y in part]
+                for start, end in zip(local, local[1:]):
+                    if distance_xy(start, end) < 0.5:
+                        continue
+                    angle = math.atan2(end[1]-start[1], end[0]-start[0]) % math.pi
+                    index = len(segments)
+                    segments.append((start, end, angle))
+                    min_x, max_x = sorted((start[0], end[0])); min_y, max_y = sorted((start[1], end[1]))
+                    for gx in range(int(math.floor(min_x/cell_size)), int(math.floor(max_x/cell_size))+1):
+                        for gy in range(int(math.floor(min_y/cell_size)), int(math.floor(max_y/cell_size))+1):
+                            grid.setdefault((gx, gy), []).append(index)
+        crossings = []
+        checked = set()
+        for indexes in grid.values():
+            for pos, first in enumerate(indexes):
+                for second in indexes[pos+1:]:
+                    pair = (min(first, second), max(first, second))
+                    if first == second or pair in checked:
+                        continue
+                    checked.add(pair)
+                    a1, a2, angle_a = segments[first]; b1, b2, angle_b = segments[second]
+                    angle_diff = abs(math.atan2(math.sin(angle_a-angle_b), math.cos(angle_a-angle_b)))
+                    angle_diff = min(angle_diff, math.pi-angle_diff)
+                    if angle_diff < min_angle:
+                        continue
+                    point = segment_intersection(a1, a2, b1, b2)
+                    if point is not None:
+                        crossings.append(point)
+        clusters = cluster_points(crossings, float(self.config.get("lane_crossing_cluster_m", 18.0)))
+        min_crossings = int(self.config.get("lane_crossing_min_count", 6))
+        icp_radius = float(self.config.get("lane_crossing_icp_radius_m", 60.0))
+        min_area = float(self.config.get("min_intersection_area_m2", 50.0))
+        max_elongation = float(self.config.get("max_intersection_elongation", 4.0))
+        generated = []
+        for cluster_index, cluster in enumerate(clusters):
+            if len(cluster) < min_crossings:
+                continue
+            center = tuple(np.mean(np.asarray(cluster, dtype=float), axis=0))
+            if any(distance_xy(center, polygon_centroid(area.polygon)) < 35.0 and
+                   polygon_area(area.polygon) >= min_area and polygon_elongation(area.polygon) <= max_elongation
+                   for area in existing):
+                continue
+            nearby = [point for point in icp_points if distance_xy(point, center) <= icp_radius]
+            polygon = convex_hull(nearby)
+            if len(polygon) < 3:
+                continue
+            if polygon[0] != polygon[-1]:
+                polygon.append(polygon[0])
+            if polygon_area(polygon) < min_area or polygon_elongation(polygon) > max_elongation:
+                continue
+            generated.append(IntersectionArea(
+                area_id="lane_crossing_{:03d}".format(cluster_index), polygon=polygon,
+                attrs={"Source": "LaneCrossing+IntersectionConnectionPoint", "PointCount": len(nearby),
+                       "CrossingCount": len(cluster)},
+            ))
+        rospy.loginfo("Generated %d lane-crossing ICP fallback intersection areas", len(generated))
+        return generated
 
     def _load_a3_drivewaysection_intersections(self) -> List[IntersectionArea]:
         shp_path = self._find_file(self.config.get("intersection_file", "A3_DRIVEWAYSECTION.shp"))
@@ -131,7 +293,7 @@ class HDMapIntersectionIndex:
 
     def _load_surface_intersection_lines(self) -> List[MapLine]:
         source = str(self.config.get("intersection_source", "surface_line_endpoints")).lower()
-        if source == "a3_drivewaysection":
+        if source in ("a3_drivewaysection", "testbed_intersection_belt"):
             return []
         if source == "a2_link_type":
             return []
@@ -200,7 +362,7 @@ class HDMapIntersectionIndex:
 
     def build_dynamic_intersections(self, map_to_vehicle: np.ndarray) -> List[IntersectionArea]:
         source = str(self.config.get("intersection_source", "surface_line_endpoints")).lower()
-        if source == "a3_drivewaysection":
+        if source in ("a3_drivewaysection", "testbed_intersection_belt"):
             return list(self.intersections)
         if source == "a2_link_type":
             return self._build_dynamic_a2_link_intersections(map_to_vehicle)
@@ -335,6 +497,7 @@ class HDMapIntersectionIndex:
         if not shp_path:
             return []
         lines = []
+        id_field = str(self.config.get("surface_line_id_field", "ID"))
         for attrs, parts in SimpleShapefile(shp_path).read():
             if not isinstance(parts, list):
                 continue
@@ -343,7 +506,7 @@ class HDMapIntersectionIndex:
                     continue
                 lines.append(
                     MapLine(
-                        line_id=str(attrs.get("ID", "")),
+                        line_id=str(attrs.get(id_field, attrs.get("ID", ""))),
                         points=[self._xy_to_local(point[0], point[1]) for point in part],
                         attrs=attrs,
                     )
@@ -1158,47 +1321,11 @@ class TailgatingStage2IntersectionDebugNode:
         self.ego_xy = (float(vehicle_to_map[0, 3]), float(vehicle_to_map[1, 3]))
         self.ego_yaw = math.degrees(math.atan2(vehicle_to_map[1, 0], vehicle_to_map[0, 0]))
         self.current_intersections = self.hdmap.build_dynamic_intersections(map_to_vehicle)
+        self.selected, self.nearest = select_intersection_for_vehicle(
+            self.current_intersections, map_to_vehicle, self.hd_map_config
+        )
 
-        candidates = []
-        nearest_rows = []
-        max_distance = float(self.hd_map_config.get("max_forward_distance_m", 160.0))
-        min_forward_overlap = float(self.hd_map_config.get("min_forward_overlap_m", -10.0))
-        max_abs_lateral = float(self.hd_map_config.get("max_abs_lateral_m", 80.0))
-        for area in self.current_intersections:
-            vehicle_points = [self.map_xy_to_vehicle(point, map_to_vehicle) for point in area.polygon]
-            xs = [point[0] for point in vehicle_points]
-            ys = [point[1] for point in vehicle_points]
-            center = np.mean(np.asarray(vehicle_points, dtype=float), axis=0)
-            distance_xy = float(np.linalg.norm(center[:2]))
-            forward_gap_any = min(xs, key=lambda value: abs(value))
-            nearest_rows.append((distance_xy, area, center, vehicle_points, min(xs), max(xs), min(ys), max(ys), forward_gap_any))
-            if max(xs) < min_forward_overlap:
-                continue
-            if abs(float(center[1])) > max_abs_lateral:
-                continue
-            forward_gap = max(0.0, min(x for x in xs if x >= min_forward_overlap))
-            if distance_xy > max_distance:
-                continue
-            score = forward_gap + abs(float(center[1])) * 1.2
-            candidates.append((score, area, center, vehicle_points, forward_gap, distance_xy))
-
-        nearest_rows.sort(key=lambda row: row[0])
-        if nearest_rows:
-            distance_xy, area, center, vehicle_points, min_x, max_x, min_y, max_y, forward_gap_any = nearest_rows[0]
-            self.nearest = {
-                "area": area,
-                "center_vehicle": center,
-                "vehicle_points": vehicle_points,
-                "distance_xy": distance_xy,
-                "min_x": min_x,
-                "max_x": max_x,
-                "min_y": min_y,
-                "max_y": max_y,
-                "forward_gap_any": forward_gap_any,
-            }
-
-        if not candidates:
-            self.selected = None
+        if self.selected is None:
             if self.nearest:
                 rospy.loginfo_throttle(
                     2.0,
@@ -1214,16 +1341,6 @@ class TailgatingStage2IntersectionDebugNode:
                 )
             self.save_debug_html("no forward intersection candidate")
             return
-        candidates.sort(key=lambda row: row[0])
-        _score, area, center, vehicle_points, forward_gap, distance_xy = candidates[0]
-        self.selected = {
-            "area": area,
-            "center_vehicle": center,
-            "vehicle_points": vehicle_points,
-            "forward_gap": forward_gap,
-            "distance_xy": distance_xy,
-            "candidate_count": len(candidates),
-        }
         self.save_debug_html("")
 
     def map_xy_to_vehicle(self, point: Point2D, map_to_vehicle: np.ndarray) -> np.ndarray:
@@ -1316,7 +1433,7 @@ class TailgatingStage2IntersectionDebugNode:
 
 
 def make_debug_html(surface_lines: Sequence[MapLine], intersections: Sequence[IntersectionArea], selected: Optional[Dict],
-                    nearest: Optional[Dict], ego_xy: Optional[Point2D], ego_yaw: float, config: Dict, status: str) -> str:
+                    nearest: Optional[Dict], ego_xy: Optional[Point2D], ego_yaw: Optional[float], config: Dict, status: str) -> str:
     selected_area = selected["area"] if selected else None
     nearest_area = nearest["area"] if nearest else None
     focus_points = []
@@ -1364,12 +1481,14 @@ def make_debug_html(surface_lines: Sequence[MapLine], intersections: Sequence[In
     ego_svg = ""
     if ego_xy is not None:
         x, y = ego_xy
-        x2 = x + math.cos(math.radians(ego_yaw)) * 20.0
-        y2 = y + math.sin(math.radians(ego_yaw)) * 20.0
-        ego_svg = (
-            '<circle class="ego" cx="{:.3f}" cy="{:.3f}" r="4.5"></circle>'
-            '<line class="ego-heading" x1="{:.3f}" y1="{:.3f}" x2="{:.3f}" y2="{:.3f}"></line>'
-        ).format(x, y, x, y, x2, y2)
+        ego_svg = '<circle class="ego" cx="{:.3f}" cy="{:.3f}" r="4.5"><title>vehicle position</title></circle>'.format(x, y)
+        if ego_yaw is not None:
+            x2 = x + math.cos(math.radians(ego_yaw)) * 20.0
+            y2 = y + math.sin(math.radians(ego_yaw)) * 20.0
+            ego_svg += (
+                '<line class="ego-heading" x1="{:.3f}" y1="{:.3f}" x2="{:.3f}" y2="{:.3f}">'
+                '<title>vehicle heading {:.1f} deg</title></line>'
+            ).format(x, y, x2, y2, ego_yaw)
 
     selected_text = status or "none"
     if selected:
@@ -1390,7 +1509,9 @@ def make_debug_html(surface_lines: Sequence[MapLine], intersections: Sequence[In
             nearest["max_x"],
         )
     source_label = "A2_LINK LinkType={} buffered links".format(config.get("a2_link_types", ["1"]))
-    if str(config.get("intersection_source", "")).lower() != "a2_link_type":
+    if str(config.get("intersection_source", "")).lower() == "testbed_intersection_belt":
+        source_label = "Testbed IntersectionBeltTerminalLine polygon + LaneBeltElementLink map"
+    elif str(config.get("intersection_source", "")).lower() != "a2_link_type":
         source_label = "B2_SURFACELINEMARK {}={} endpoints".format(
             config.get("surface_attribute_field", "Kind"),
             config.get("intersection_surface_values", ["505"]),
@@ -1407,11 +1528,11 @@ def make_debug_html(surface_lines: Sequence[MapLine], intersections: Sequence[In
     .bar strong { color: #fca5a5; }
     .wrap { height: calc(100% - 48px); padding: 8px; box-sizing: border-box; }
     svg { width: 100%; height: 100%; background: #020617; border: 1px solid #334155; }
-    .surface { fill: none; stroke: #94a3b8; stroke-width: 0.45; opacity: 0.25; vector-effect: non-scaling-stroke; }
+    .surface { fill: none; stroke: #94a3b8; stroke-width: 1.0; opacity: 0.62; vector-effect: non-scaling-stroke; }
     .intersection { fill: #64748b; fill-opacity: 0.20; stroke: #f8fafc; stroke-width: 2.0; vector-effect: non-scaling-stroke; }
     .intersection.nearest { fill: #facc15; fill-opacity: 0.44; stroke: #ffffff; stroke-width: 3.5; vector-effect: non-scaling-stroke; }
     .intersection.selected { fill: #ef4444; fill-opacity: 0.62; stroke: #ffffff; stroke-width: 4.5; vector-effect: non-scaling-stroke; }
-    .ego { fill: #38bdf8; stroke: #ffffff; stroke-width: 2.0; vector-effect: non-scaling-stroke; }
+    .ego { fill: #38bdf8; stroke: #ffffff; stroke-width: 3.0; vector-effect: non-scaling-stroke; }
     .ego-heading { stroke: #facc15; stroke-width: 3.0; vector-effect: non-scaling-stroke; }
   </style>
 </head>
@@ -1500,8 +1621,73 @@ def map_xy_to_vehicle(point: Point2D, map_to_vehicle: np.ndarray) -> np.ndarray:
     return (map_to_vehicle @ p_map)[:3]
 
 
+def select_intersection_for_vehicle(intersections: Sequence[IntersectionArea], map_to_vehicle: np.ndarray,
+                                    config: Dict):
+    """Shared production/debug selection: nearest area plus best forward area."""
+    candidates = []
+    nearest_rows = []
+    max_distance = float(config.get("max_forward_distance_m", 160.0))
+    min_forward_overlap = float(config.get("min_forward_overlap_m", -10.0))
+    max_abs_lateral = float(config.get("max_abs_lateral_m", 80.0))
+    min_area = float(config.get("min_intersection_area_m2", 0.0))
+    max_elongation = float(config.get("max_intersection_elongation", float("inf")))
+    for area in intersections:
+        # Some testbed IntersectionBelt records are approach-side line/point
+        # fragments rather than a drivable intersection area. Never rank these
+        # degenerate polygons as nearest/forward enforcement candidates.
+        if polygon_area(area.polygon) < min_area or polygon_elongation(area.polygon) > max_elongation:
+            continue
+        vehicle_points = [map_xy_to_vehicle(point, map_to_vehicle) for point in area.polygon]
+        xs = [point[0] for point in vehicle_points]
+        ys = [point[1] for point in vehicle_points]
+        center = np.mean(np.asarray(vehicle_points, dtype=float), axis=0)
+        distance = float(np.linalg.norm(center[:2]))
+        nearest_rows.append((distance, area, center, vehicle_points, min(xs), max(xs), min(ys), max(ys), min(xs, key=abs)))
+        if max(xs) < min_forward_overlap or abs(float(center[1])) > max_abs_lateral or distance > max_distance:
+            continue
+        forward_gap = max(0.0, min(x for x in xs if x >= min_forward_overlap))
+        candidates.append((forward_gap + abs(float(center[1])) * 1.2, area, center, vehicle_points, forward_gap, distance))
+    nearest = None
+    if nearest_rows:
+        distance, area, center, points, min_x, max_x, min_y, max_y, gap = min(nearest_rows, key=lambda row: row[0])
+        nearest = {"area": area, "center_vehicle": center, "vehicle_points": points, "distance_xy": distance,
+                   "min_x": min_x, "max_x": max_x, "min_y": min_y, "max_y": max_y, "forward_gap_any": gap}
+    selected = None
+    if candidates:
+        _, area, center, points, gap, distance = min(candidates, key=lambda row: row[0])
+        selected = {"area": area, "center_vehicle": center, "vehicle_points": points, "forward_gap": gap,
+                    "distance_xy": distance, "candidate_count": len(candidates)}
+    return selected, nearest
+
+
 def distance_xy(a: Point2D, b: Point2D) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def segment_intersection(a: Point2D, b: Point2D, c: Point2D, d: Point2D):
+    r = (b[0]-a[0], b[1]-a[1]); s = (d[0]-c[0], d[1]-c[1])
+    denominator = r[0]*s[1] - r[1]*s[0]
+    if abs(denominator) < 1e-9:
+        return None
+    q = (c[0]-a[0], c[1]-a[1])
+    t = (q[0]*s[1] - q[1]*s[0]) / denominator
+    u = (q[0]*r[1] - q[1]*r[0]) / denominator
+    if -1e-7 <= t <= 1.0000001 and -1e-7 <= u <= 1.0000001:
+        return a[0]+t*r[0], a[1]+t*r[1]
+    return None
+
+
+def polygon_centroid(polygon: Sequence[Point2D]):
+    points = polygon[:-1] if len(polygon) > 1 and polygon[0] == polygon[-1] else polygon
+    return tuple(np.mean(np.asarray(points, dtype=float), axis=0))
+
+
+def polygon_elongation(polygon: Sequence[Point2D]):
+    points = polygon[:-1] if len(polygon) > 1 and polygon[0] == polygon[-1] else polygon
+    if len(points) < 3:
+        return float("inf")
+    eigenvalues = np.linalg.eigvalsh(np.cov(np.asarray(points, dtype=float).T))
+    return math.sqrt(float(max(eigenvalues)) / max(float(min(eigenvalues)), 1e-9))
 
 
 def convex_hull(points: Sequence[Point2D]) -> List[Point2D]:

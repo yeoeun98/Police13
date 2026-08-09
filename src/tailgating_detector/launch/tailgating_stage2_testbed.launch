@@ -1,0 +1,9 @@
+<launch>
+  <arg name="base_config" default="$(find tailgating_detector)/config/tailgating_stage2_intersection_debug.yaml"/>
+  <arg name="testbed_config" default="$(find tailgating_detector)/config/tailgating_stage2_testbed.yaml"/>
+  <node pkg="tailgating_detector" type="tailgating_stage2_intersection_debug_node.py"
+        name="tailgating_stage2_testbed_node" output="screen">
+    <rosparam command="load" file="$(arg base_config)"/>
+    <rosparam command="load" file="$(arg testbed_config)"/>
+  </node>
+</launch>

@@ -1,0 +1,8 @@
+<launch>
+  <arg name="base_config" default="$(find designed_lane)/config/bus_lane_violation.yaml"/>
+  <arg name="testbed_config" default="$(find designed_lane)/config/bus_lane_violation_testbed.yaml"/>
+  <rosparam command="load" file="$(arg base_config)"/>
+  <rosparam command="load" file="$(arg testbed_config)"/>
+  <node pkg="designed_lane" type="bus_lane_violation_node.py"
+        name="bus_lane_violation_testbed_node" output="screen"/>
+</launch>

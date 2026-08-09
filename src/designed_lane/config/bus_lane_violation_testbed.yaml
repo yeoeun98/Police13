@@ -1,0 +1,48 @@
+topics:
+  image: /camera/image_raw/compressed
+  lidar: /ouster/points
+  bbox: /perception/object_bboxes
+  tf: /tf
+
+frames:
+  map: map
+  base: base_link
+  camera: camera_color_optical_frame
+
+hd_map:
+  path: /home/yeoh/Police13/HD-Map/testbed
+  map_crs: EPSG:32652
+  link_file: LaneBeltElementLink.shp
+  link_id_field: lbe_id
+  link_type_field: usagetype
+  surface_line_file: LaneBeltSideline.shp
+  convert_utm_to_local: true
+  local_origin_in_global: [297500.0, 4136300.0, 0.0]
+  # 현재 테스트베드에는 확정된 버스 전용차로가 없다. 향후 lbe_id만 추가한다.
+  bus_lane_link_ids: []
+  bus_lane_link_types: []
+  bus_lane_type_names: []
+  allow_attribute_text_match: false
+  lane_width_m: 3.5
+  html_context_margin_m: 150.0
+  debug_plot_path: /home/yeoh/Police13/testbed_bus_lane_hdmap_debug.png
+  debug_html_path: /home/yeoh/Police13/testbed_bus_lane_hdmap_debug.html
+
+projection:
+  camera_frame: camera_color_optical_frame
+
+lidar_extrinsic:
+  frame: os_sensor
+
+violation:
+  # /vision/front/data vehType 정의:
+  # 1=일반 승용차, 2=버스, 3=트럭, 4=용달차, 7=오토바이
+  vehicle_type_names:
+    "1": passenger_car
+    "2": bus
+    "3": truck
+    "4": light_truck
+    "7": motorcycle
+  # 향후 버스 전용차로가 등록되면 승용차와 오토바이만 위반 대상으로 판정한다.
+  target_vehicle_types: [1, 7]
+  check_all_bbox_lidar_objects: false

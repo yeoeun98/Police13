@@ -1,0 +1,39 @@
+{
+  "created_at_utc": "2026-07-27T15:34:56.836628+00:00",
+  "generator": "/home/yeoh/Police13/src/lying_pedestrian_work/scripts/video_to_compressed_bag.py",
+  "project_source_commit": "4895782915756e58845055cf46de6847ff01ca5e",
+  "bag": {
+    "path": "/home/yeoh/Police13/src/lying_pedestrian_work/bag/nancy_s3_vehicle_stand_to_fall.bag",
+    "bytes": 5341926,
+    "sha256": "a46ecf731e1bce28c81ff874a0c270e378e3c7caf445a459a694da54f5ad04ca",
+    "topic": "/camera/image_raw/compressed",
+    "message_type": "sensor_msgs/CompressedImage",
+    "messages": 45,
+    "rate_hz": 5.0,
+    "duration_seconds": 8.8
+  },
+  "source": {
+    "path": "/home/yeoh/Police13/src/lying_pedestrian_work/validation/fall_previews/nancy_s3_vehicle_stand_to_fall_preview.mp4",
+    "bytes": 1088033,
+    "sha256": "19ea84aec188572f0c1b829cc8885974ddbf3bdb88eb6a78abfeeed920ab0bcb",
+    "url": "https://zenodo.org/records/18375218",
+    "license": "CC BY 4.0",
+    "caption": "NANCY Scenario 3 vehicle-mounted view: pedestrian walks, falls, and lies on the road.",
+    "width": 1280,
+    "height": 720,
+    "fps": 30.0,
+    "frame_count": 270
+  },
+  "selection": {
+    "start_seconds": 0.0,
+    "duration_seconds": 0.0,
+    "start_frame": 0,
+    "end_frame_exclusive": 270,
+    "frame_stride": 6,
+    "max_frames": 0,
+    "selected_first_frame": 0,
+    "selected_last_frame": 264,
+    "jpeg_quality": 90,
+    "frame_id": "camera"
+  }
+}

@@ -244,13 +244,14 @@ class HDMapTrafficLightIndex:
             rospy.logwarn("Traffic light SHP not found under %s", self.hd_map_path)
             return []
         lights = []
+        id_field = str(self.config.get("traffic_light_id_field", "ID"))
         for attrs, point_global in SimpleShapefile(shp_path).read():
             if point_global is None or not isinstance(point_global, np.ndarray):
                 continue
             point_local = self._map_point_to_local(point_global)
             lights.append(
                 TrafficLight(
-                    light_id=str(attrs.get("ID", "")),
+                    light_id=str(attrs.get(id_field, attrs.get("ID", ""))),
                     point_local=point_local,
                     point_global=point_global.astype(float),
                     attrs=attrs,
@@ -263,6 +264,7 @@ class HDMapTrafficLightIndex:
         if not shp_path:
             return []
         lines = []
+        id_field = str(self.config.get("surface_line_id_field", "ID"))
         for attrs, parts in SimpleShapefile(shp_path).read():
             if not isinstance(parts, list):
                 continue
@@ -271,7 +273,7 @@ class HDMapTrafficLightIndex:
                     continue
                 lines.append(
                     MapLine(
-                        line_id=str(attrs.get("ID", "")),
+                        line_id=str(attrs.get(id_field, attrs.get("ID", ""))),
                         points=[self._xy_to_local(x, y) for x, y in part],
                         attrs=attrs,
                     )
